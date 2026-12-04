@@ -99,6 +99,8 @@ Environment=NODE_ENV=production
 Environment=HOST=0.0.0.0
 Environment=PORT=$port
 Environment=JEUX_ETAT=/var/lib/jeux
+# Adresse publique (JEUX_URL), écrite une fois à la main. Ni l’installation ni les mises à jour n’y touchent.
+EnvironmentFile=-/etc/jeux-passerelle.env
 ExecStart=/opt/jeux-node/bin/node /opt/jeux/serveur.mjs
 Restart=on-failure
 RestartSec=3
