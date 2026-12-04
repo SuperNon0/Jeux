@@ -12,45 +12,62 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/SuperNon0/Jeux/main/ct/j
 
 Le script utilise le moteur de [Proxmox VE Helper-Scripts](https://community-scripts.org/) pour créer le conteneur LXC. Choisis les paramètres par défaut ou règle le stockage, le réseau et les ressources dans le menu avancé. Le conteneur télécharge ensuite le jeu et ses fichiers depuis ce dépôt. L’adresse sur le port `3000` s’affiche à la fin.
 
-## Cloudflare Tunnel avec un lien hôte et un lien invité
+## Une seule adresse derrière la passerelle Authentik
 
-Réutilise ton tunnel existant. Les exemples ci-dessous utilisent `hote-jeux.super-nono.cc` et `jouer.super-nono.cc`. Le [tutoriel SSO de SuperNon0/site](https://github.com/SuperNon0/site/blob/main/docs/tuto-cloudflare-sso.md) décrit une application Access couvrant `*.super-nono.cc`. Si elle existe toujours, le sous-domaine invité doit avoir sa propre règle.
+Jeux est publié à **une seule adresse**, `https://jeux.super-nono.cc`, derrière la passerelle Authentik de super-nono.cc (dépôt [SuperNon0/site](https://github.com/SuperNon0/site), dossier `passerelle`). C’est la passerelle qui décide qui entre : le site ne lit aucune identité, aucun en-tête `X-Authentik-*` et aucune clé.
 
-1. Dans **Zero Trust → Access controls → Applications**, crée une application **Self-hosted** pour le seul hostname `hote-jeux.super-nono.cc`. Ajoute une politique **Allow** pour les e-mails autorisés à administrer Jeux. Dans **Edit → Additional settings**, copie l’**Application Audience (AUD) Tag** de cette application. Note aussi l’URL complète de ton équipe, de la forme `https://nom-equipe.cloudflareaccess.com`.
-2. Si ta règle générique couvre les invités, crée une application **Self-hosted** pour le seul hostname `jouer.super-nono.cc`, avec une politique **Bypass → Include Everyone**. L’application exacte prend priorité sur le domaine générique. Réserve cette règle au seul hostname invité. RecipeLog utilise le même principe d’exception ciblée sur une route. [Exemple RecipeLog](https://github.com/SuperNon0/recipelogs/blob/main/docs/connexion-cloudflare/README.md) · [Règles Access](https://developers.cloudflare.com/cloudflare-one/access-controls/policies/)
-3. Dans **Networks → Connectors → Cloudflare Tunnels**, ouvre ton tunnel et ajoute les deux **Published application routes**. Les deux pointent vers `http://IP_DU_LXC:3000` lorsque `cloudflared` tourne sur une autre machine. Utilise `http://127.0.0.1:3000` si le connecteur tourne dans le LXC du jeu. Sur chaque route, garde le hostname public envoyé au serveur. Si tu renseignes **HTTP Host Header**, mets le sous-domaine public correspondant à la route.
-4. Active **Protect with Access** sur la route hôte avec le nom d’équipe et l’AUD utilisés à l’étape 1. Laisse ce réglage désactivé sur la route invitée. Jeux vérifie aussi le jeton hôte côté serveur, selon le même principe que le panneau de `site`. [Contrôle du JWT dans SuperNon0/site](https://github.com/SuperNon0/site/blob/main/panel/auth.py)
+- **Tout le site demande la connexion**, sauf la page des joueurs. Toute personne qui a passé la connexion est l’hôte : créer et gérer un salon, place d’hôte et narration, Administration, mise à jour, démo, compositions partagées. Qui peut se connecter se règle dans le hub et dans Authentik, jamais dans Jeux.
+- **Les joueurs vivent sous `/jouer`**, ouvert à tous sans connexion : `/jouer/<salon>` (où mène le QR code) et `/jouer` pour taper un code. Un joueur peut seulement rejoindre un salon existant, choisir son prénom et jouer sa place. Aucune action d’hôte n’existe sous `/jouer`.
+- **La protection** vient d’Authentik devant le site et du pare-feu Proxmox du conteneur, qui n’ouvre le port 3000 qu’à l’IP de la passerelle.
 
-Dans le conteneur LXC, renseigne ces quatre valeurs dans `/etc/jeux-cloudflare.env`.
+### Dans le hub de la passerelle
 
-```ini
-JEUX_URL_HOTE=https://hote-jeux.super-nono.cc
-JEUX_URL_INVITES=https://jouer.super-nono.cc
-CF_ACCESS_TEAM_DOMAIN=https://nom-equipe.cloudflareaccess.com
-CF_ACCESS_AUD=REMPLACER_PAR_LE_TAG_AUD
+Sites → Ajouter : sous-domaine `jeux`, cible `IP_DU_CONTENEUR:3000`. Dans **Chemins ouverts sans connexion**, remplace les valeurs par défaut (Jeux n’a ni MCP ni `/api/notify`) par :
+
+```
+/jouer
+/sw.js$
+/sante$
 ```
 
-Lance `systemctl edit jeux.service` et ajoute ce bloc.
+Le manifeste, les icônes, `/apple-touch-icon.png` et `/favicon.ico` sont toujours ouverts par le hub, rien à ajouter.
+
+### Dans le conteneur : `/etc/jeux-passerelle.env`
+
+Ce fichier contient une seule ligne. Il sert au lien du QR code. Ni l’installation ni les mises à jour ne le créent ni ne le modifient.
+
+```ini
+JEUX_URL=https://jeux.super-nono.cc
+```
+
+Le service le lit déjà dans les nouvelles installations (`EnvironmentFile=-/etc/jeux-passerelle.env`). Sur un conteneur plus ancien, lance `systemctl edit jeux.service` et mets ce bloc à la place de l’ancien :
 
 ```ini
 [Service]
-EnvironmentFile=/etc/jeux-cloudflare.env
+EnvironmentFile=/etc/jeux-passerelle.env
 ```
 
-Applique avec `systemctl daemon-reload && systemctl restart jeux`. Le jeu contacte le domaine de l’équipe pour récupérer les clés de signature. Vérifie ensuite les deux liens dans des fenêtres privées séparées.
+Applique avec `systemctl daemon-reload && systemctl restart jeux`, puis vérifie avec `curl -fsS http://127.0.0.1:3000/sante` (réponse `ok`).
 
-- **Lien hôte**. Cloudflare demande l’e-mail. Après connexion, le site affiche Administration et permet de créer un salon.
-- **Lien invité**. Ouvre le QR code créé par l’hôte et choisis ton prénom dans la liste, sans demande d’e-mail.
-- **Diagnostic**. Depuis le LXC, `curl -fsS http://127.0.0.1:3000/sante` indique la version et l’état du service. Avec Cloudflare activé, ouvre le site via l’un des deux sous-domaines. Un code 421 sur l’un de ces liens indique généralement que le nom d’hôte transmis à Jeux diffère de celui configuré.
+- **Sans `JEUX_URL`**, le site marche pareil, et le QR code prend l’adresse de la page ouverte : pratique sur le Wi-Fi de la maison (`http://IP_DU_CONTENEUR:3000`, joueurs sur `http://IP_DU_CONTENEUR:3000/jouer/<salon>`).
+- **Avec `JEUX_URL`**, l’adresse doit être en HTTPS, sans chemin. Sinon le service refuse de démarrer et l’explique dans `journalctl -u jeux`.
+- **Anciennes adresses** : une requête qui arrive encore sur `hote-jeux.super-nono.cc` ou `jouer.super-nono.cc` (vieux favori, vieux QR code) est renvoyée vers `jeux.super-nono.cc` (`/jouer/<salon>` pour les joueurs).
+- **Se déconnecter** : Plus → Se déconnecter, ou Plus → Réglages et écran d’accueil.
 
-[Documentation Cloudflare Access et Tunnel](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/self-hosted-public-app/)
+### Pare-feu Proxmox (obligatoire)
+
+C’est la seule barrière si quelqu’un joint le conteneur en direct. Sur le conteneur Jeux : **Pare-feu → Options → Pare-feu : Oui**, politique d’entrée **DROP**, puis une règle **ACCEPT** depuis l’IP de la passerelle vers le port `3000` (et SSH depuis ton réseau si besoin).
+
+### Sur l’écran d’accueil
+
+Jeux s’installe comme une appli (manifeste, icônes, service worker). Les étapes pour iPhone, Android et ordinateur sont dans **Plus → Réglages et écran d’accueil**.
 
 ### Panneau d’administration
 
-Une fois connecté au lien hôte, ouvre **Administration** pour voir tous les salons du serveur, y compris les salons en pause. Le panneau affiche leur état et le nombre de joueurs, sans afficher leurs cartes ni leurs votes.
+Une fois connecté par la passerelle, ouvre **Administration** pour voir tous les salons du serveur, y compris les salons en pause. Le panneau affiche leur état et le nombre de joueurs, sans afficher leurs cartes ni leurs votes.
 
 - **Tous les salons** permet de terminer un salon et de garder son entrée dans le panneau. **Supprimer** retire définitivement le salon et les accès des joueurs. Les salons restent dans le panneau jusqu’à leur suppression manuelle.
-- **Créer un salon → Compositions partagées** permet d’enregistrer une configuration pour la retrouver sur le lien hôte depuis un autre navigateur. Pour la modifier, charge-la dans **Composition rapide**, change les règles et choisis **Mettre à jour la composition**.
+- **Créer un salon → Compositions partagées** permet d’enregistrer une configuration pour la retrouver depuis un autre navigateur. Pour la modifier, charge-la dans **Composition rapide**, change les règles et choisis **Mettre à jour la composition**.
 - **Essayer la démo** ouvre une partie privée avec quatre joueurs simulés, y compris l’élection du maire.
 - **Annonces audio** permet d’écouter un fichier, de remplacer une annonce existante ou d’ajouter un MP3 à la bibliothèque. Taille maximale de 8 Mio. Dans **Son d’un événement**, tu peux aussi associer un MP3 à une étape du jeu, le préécouter et régler le volume des annonces. Les MP3 importés restent dans `/var/lib/jeux/audio` quand une mise à jour remplace le code.
 - **Mise à jour** récupère la branche `main` de `SuperNon0/Jeux`. Le panneau affiche le téléchargement, la préparation des dépendances, le redémarrage et la vérification du service. S’il ne redémarre pas correctement, le service restaure le dossier précédent. Une fois la nouvelle version en ligne, toutes les pages ouvertes (administration, accueil et téléphones des joueurs) se rechargent d’elles-mêmes en moins de 20 secondes. Les parties et les sessions sauvegardées reprennent après reconnexion. Les journaux sont accessibles avec `journalctl -u jeux-update.service -n 50`.

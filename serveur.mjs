@@ -1,18 +1,31 @@
 import { createServer } from 'node:http';
-import { randomBytes, randomInt, randomUUID } from 'node:crypto';
-import { createReadStream, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto';
+import { createReadStream, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { promisify } from 'node:util';
 import QRCode from 'qrcode';
-import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { Partie, verifierConfiguration } from './partie.mjs';
 import { modesPassage, porteesPassage, prenoms, votePasse } from './regles.mjs';
 
 const version = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
-const indexHtml = readFileSync(new URL('./public/index.html', import.meta.url), 'utf8').replaceAll('__JEUX_VERSION__', version);
-const acces = configurerAcces(process.env);
+const indexModele = readFileSync(new URL('./public/index.html', import.meta.url), 'utf8');
+// Empreinte des fichiers du site, calculée au démarrage à partir de leur contenu : elle change à chaque mise à jour.
+const empreinte = (() => {
+  const hachage = createHash('sha256');
+  const dossier = new URL('./public/', import.meta.url);
+  for (const nom of readdirSync(dossier, { recursive: true }).filter(nom => /\.(?:css|m?js|html|svg|webmanifest)$/.test(nom)).sort()) {
+    hachage.update(`${nom}\0`).update(readFileSync(new URL(nom, dossier))).update('\0');
+  }
+  return hachage.digest('hex').slice(0, 12);
+})();
+let adresseSite;
+try { adresseSite = configurerAdresse(process.env); }
+catch (incident) {
+  console.error(`Jeux ne démarre pas : ${incident.message}`);
+  process.exit(1);
+}
 const executerFichier = promisify(execFile);
 const audioInclus = new URL('./public/audio/', import.meta.url);
 const sousTitres = JSON.parse(readFileSync(new URL('./public/annonces.json', import.meta.url), 'utf8'));
@@ -29,52 +42,51 @@ const listePrenoms = Object.values(prenoms);
 const tailleMaxAudio = 8 * 1024 * 1024;
 const erreurHttp = (status, message) => Object.assign(new Error(message), { status });
 
-function configurerAcces({ JEUX_URL_HOTE, JEUX_URL_INVITES, CF_ACCESS_TEAM_DOMAIN, CF_ACCESS_AUD }) {
-  const requis = [JEUX_URL_HOTE, JEUX_URL_INVITES, CF_ACCESS_TEAM_DOMAIN, CF_ACCESS_AUD];
-  if (!requis.some(Boolean)) return null;
-  if (requis.some(valeur => !valeur)) {
-    throw new Error('Renseigne JEUX_URL_HOTE, JEUX_URL_INVITES, CF_ACCESS_TEAM_DOMAIN et CF_ACCESS_AUD ensemble.');
+// Une seule adresse : la passerelle Authentik protège tout le site, sauf /jouer (ouvert aux joueurs).
+// Le site ne lit aucune identité : toute requête hors de /jouer est celle de l’hôte.
+function configurerAdresse({ JEUX_URL }) {
+  if (!JEUX_URL) return null;
+  let adresse;
+  try { adresse = new URL(JEUX_URL); } catch { adresse = null; }
+  if (!adresse || adresse.protocol !== 'https:' || adresse.href !== adresse.origin + '/') {
+    throw new Error(`JEUX_URL doit être une adresse HTTPS sans chemin, par exemple https://jeux.super-nono.cc (reçu : ${JEUX_URL}).`);
   }
-  const origine = valeur => {
-    const url = new URL(valeur);
-    if (url.protocol !== 'https:' || url.href !== url.origin + '/') throw new Error('Indique une origine HTTPS sans chemin ni paramètres.');
-    return url;
-  };
-  const hote = origine(JEUX_URL_HOTE);
-  const invites = origine(JEUX_URL_INVITES);
-  const equipe = origine(CF_ACCESS_TEAM_DOMAIN);
-  if (hote.host === invites.host || !/^[a-z0-9-]+\.cloudflareaccess\.com$/.test(equipe.host)) {
-    throw new Error('Utilise deux domaines distincts et une URL d’équipe Cloudflare Access valide.');
-  }
-  const cles = createRemoteJWKSet(new URL('/cdn-cgi/access/certs', equipe), { timeoutDuration: 4500 });
-  return { hote, invites, equipe, aud: CF_ACCESS_AUD, cles };
+  return adresse;
 }
 
-async function modeAcces(req) {
-  if (!acces) return 'local';
-  const domaine = req.headers.host?.toLowerCase();
-  const hote = domaine === acces.hote.host;
-  if (!hote && domaine !== acces.invites.host) return null;
-  const origine = hote ? acces.hote.origin : acces.invites.origin;
-  if (['POST', 'PUT'].includes(req.method)) {
-    const type = req.headers['content-type'] ?? '';
-    const typeAttendu = req.method === 'POST' ? /^application\/json(?:;|$)/i : /^(audio\/mpeg|application\/octet-stream)(?:;|$)/i;
-    if ((req.headers.origin && req.headers.origin !== origine) || !typeAttendu.test(type)) {
-      throw erreurHttp(403, 'Origine ou format de requête invalide.');
-    }
+const anciennesAdresses = { 'hote-jeux.super-nono.cc': 'hote', 'jouer.super-nono.cc': 'jouer' };
+const adresseParDefaut = 'https://jeux.super-nono.cc';
+const codeSalon = /^[A-HJ-NP-Z2-9]{6}$/;
+
+function nomRecu(req) {
+  const valeur = String(req.headers['x-forwarded-host'] ?? req.headers.host ?? '').split(',')[0].trim().toLowerCase();
+  return valeur.replace(/:\d+$/, '');
+}
+
+// Vieux favori ou vieux QR code : on renvoie vers l’adresse unique, en gardant le salon.
+function ancienneAdresse(req, url) {
+  const type = anciennesAdresses[nomRecu(req)];
+  if (!type || nomRecu(req) === adresseSite?.hostname) return null;
+  const cible = adresseSite?.origin ?? adresseParDefaut;
+  if (type === 'hote') return cible + url.pathname + url.search;
+  const salon = (url.searchParams.get('salon') ?? '').toUpperCase();
+  return cible + (codeSalon.test(salon) ? `/jouer/${salon}` : '/jouer');
+}
+
+function verifierEnvoi(req) {
+  if (!['POST', 'PUT'].includes(req.method)) return;
+  const type = req.headers['content-type'] ?? '';
+  const typeAttendu = req.method === 'POST' ? /^application\/json(?:;|$)/i : /^(audio\/mpeg|application\/octet-stream)(?:;|$)/i;
+  const origine = req.headers.origin;
+  let origineValide = !origine;
+  if (origine) {
+    try {
+      const recue = new URL(origine);
+      origineValide = recue.origin === adresseSite?.origin || recue.host.toLowerCase() === String(req.headers.host ?? '').toLowerCase() ||
+        recue.host.toLowerCase() === String(req.headers['x-forwarded-host'] ?? '').split(',')[0].trim().toLowerCase();
+    } catch { origineValide = false; }
   }
-  if (!hote) return 'invite';
-  const assertion = req.headers['cf-access-jwt-assertion'];
-  if (typeof assertion !== 'string') throw Object.assign(new Error('Connecte-toi via Cloudflare Access avec le lien hôte.'), { status: 403 });
-  try {
-    await jwtVerify(assertion, acces.cles, {
-      issuer: acces.equipe.origin, audience: acces.aud, algorithms: ['RS256'],
-      requiredClaims: ['sub', 'exp', 'iat'],
-    });
-  } catch {
-    throw Object.assign(new Error('La session Cloudflare Access est invalide ou expirée.'), { status: 403 });
-  }
-  return 'hote';
+  if (!origineValide || !typeAttendu.test(type)) throw erreurHttp(403, 'Origine ou format de requête invalide.');
 }
 
 const salons = new Map();
@@ -349,14 +361,20 @@ function vue(salon, joueur) {
   };
 }
 
+// Seules actions possibles depuis /jouer. Tout le reste (lancer, réglages, bots, co-hôte, reprises, narration…) est côté hôte.
+// Les actions d’animation (pause, passer…) restent réservées à l’hôte ou au co-hôte qu’il a désigné : vérifié plus bas.
+const actionsJoueurs = new Set(['rejoindre', 'recuperer', 'reprise', 'apercu', 'etat', 'absence', 'agir',
+  'chronometre', 'pause', 'reprendre', 'passer', 'prolonger']);
+
 function gerer(salon, action, data, token, mode) {
+  if (mode === 'invite' && !actionsJoueurs.has(action)) throw erreurHttp(403, 'Cette action est réservée à l’hôte.');
   if (salon.demo && (mode !== 'hote' || !salon.sessions.has(token))) throw erreurHttp(404, 'Cette démo est réservée à son administrateur.');
   if (!salon.demo && mode === 'invite' && (salon.sessions.get(token) === salon.config.hote ||
       (action === 'recuperer' && data.joueur === salon.config.hote))) {
-    throw Object.assign(new Error('Cette place doit être ouverte avec le lien hôte.'), { status: 403 });
+    throw erreurHttp(403, 'La place de l’hôte s’ouvre depuis l’espace hôte, pas depuis la page des joueurs.');
   }
   if (mode === 'hote' && action === 'rejoindre') {
-    throw Object.assign(new Error('Rejoins la partie avec le lien d’invitation.'), { status: 403 });
+    throw erreurHttp(403, 'Rejoins la partie avec le lien des joueurs (/jouer).');
   }
   if (salon.cloture && !['apercu', 'etat', 'absence'].includes(action)) {
     throw erreurHttp(410, 'Cette partie a été terminée par l’administration.');
@@ -392,7 +410,7 @@ function gerer(salon, action, data, token, mode) {
     const demande = salon.demandes.get(token);
     if (!demande || Date.now() - demande.date > dureeReprise) throw new Error('La demande a expiré.');
     if (mode === 'invite' && demande.joueur === salon.config.hote) {
-      throw Object.assign(new Error('Cette place doit être ouverte avec le lien hôte.'), { status: 403 });
+      throw erreurHttp(403, 'La place de l’hôte s’ouvre depuis l’espace hôte, pas depuis la page des joueurs.');
     }
     return { statut: demande.statut, token: demande.token };
   }
@@ -616,8 +634,8 @@ function enregistrerComposition(data) {
   return { composition: nouvelle, compositions };
 }
 
-async function admin(req, res, chemin, mode) {
-  if (mode !== 'hote') throw erreurHttp(403, 'Ce panneau est réservé au lien hôte protégé par Cloudflare Access.');
+// Administration : uniquement appelée depuis l’espace hôte (jamais sous /jouer).
+async function admin(req, res, chemin) {
   if (req.method === 'GET' && chemin === '/api/admin') {
     const liste = [...salons.values()].map(salon => {
       const { nom, ...infos } = resume(salon, salon.config.hote);
@@ -685,102 +703,181 @@ function json(res, status, objet) {
   res.end(JSON.stringify(objet));
 }
 
-const formats = { html: 'text/html; charset=utf-8', css: 'text/css; charset=utf-8', js: 'text/javascript; charset=utf-8', mjs: 'text/javascript; charset=utf-8', png: 'image/png', svg: 'image/svg+xml', woff2: 'font/woff2', mp3: 'audio/mpeg' };
+const formats = { html: 'text/html; charset=utf-8', css: 'text/css; charset=utf-8', js: 'text/javascript; charset=utf-8', mjs: 'text/javascript; charset=utf-8', png: 'image/png', svg: 'image/svg+xml', woff2: 'font/woff2', mp3: 'audio/mpeg', ico: 'image/x-icon', webmanifest: 'application/manifest+json; charset=utf-8' };
+const lienDeconnexion = '/outpost.goauthentik.io/sign_out';
+// Fichiers utiles à tout le monde : servis à la racine (hôte) et sous /jouer (joueurs).
+const fichierCommun = /^\/(?:(?:style|encre|polices)\.css|app\.js|icones\.svg|favicon\.ico|polices\/[a-z0-9-]+\.woff2|illustrations\/(?:roles\/)?[a-z-]+\.png|loup-garou\/roles\/[a-z-]+\.mjs|audio\/[a-z0-9-]+\.mp3)$/;
+// Appli sur l’écran d’accueil : côté hôte seulement, aux chemins que le hub laisse toujours passer.
+const fichierHote = /^\/(?:manifest\.webmanifest|sw\.js|apple-touch-icon\.png|icones\/icone-(?:192|512|512-maskable)\.png)$/;
+const textesCalcules = new Map();
+
+function pageIndex(racine) {
+  const appli = racine ? '' : `<link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/png" sizes="192x192" href="/icones/icone-192.png">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">`;
+  return indexModele.replaceAll('__JEUX_VERSION__', version).replaceAll('__EMPREINTE__', empreinte)
+    .replaceAll('__RACINE__', racine).replace('__APPLI__', appli);
+}
+const pages = { '': pageIndex(''), '/jouer': pageIndex('/jouer') };
+
+// Les CSS et JS sont servis avec « ?v=<empreinte> » : leurs imports aussi, pour ne jamais rester bloqués en cache.
+function texteServi(fichier, racine) {
+  const cle = racine + fichier;
+  if (textesCalcules.has(cle)) return textesCalcules.get(cle);
+  let texte = readFileSync(new URL(`./public${fichier}`, import.meta.url), 'utf8');
+  if (/\.m?js$/.test(fichier)) {
+    texte = texte.replace(/(\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)(['"])(\.{1,2}\/[^'"?]+\.m?js)\2/g, `$1$2$3?v=${empreinte}$2`);
+  }
+  if (fichier.endsWith('.css') && racine) texte = texte.replace(/url\((['"]?)\/(?!\/)/g, `url($1${racine}/`);
+  if (fichier === '/sw.js') texte = texte.replaceAll('__JEUX_SW_VERSION__', `${version}-${empreinte}`);
+  const contenu = Buffer.from(texte);
+  const resultat = { contenu, etiquette: `"${createHash('sha256').update(contenu).digest('base64url').slice(0, 22)}"` };
+  textesCalcules.set(cle, resultat);
+  return resultat;
+}
+
+function configuration(mode) {
+  return { mode, version, adresseJoueurs: adresseSite?.origin ?? null, son, prenoms: listePrenoms,
+    ...(mode === 'hote' && { compositions, deconnexion: lienDeconnexion }) };
+}
+
+function envoyerPage(req, res, racine) {
+  const page = pages[racine];
+  res.writeHead(200, { 'Content-Type': formats.html, 'Cache-Control': 'no-store', 'Content-Length': Buffer.byteLength(page) });
+  return res.end(req.method === 'GET' ? page : undefined);
+}
+
+async function servirFichier(req, res, url, fichier, racine) {
+  const extension = fichier.split('.').at(-1);
+  const cacheLong = url.searchParams.get('v') === empreinte;
+  const entetes = { 'Content-Type': formats[extension], 'Cache-Control': cacheLong ? 'public, max-age=31536000, immutable' : 'no-cache' };
+  if (['css', 'js', 'mjs'].includes(extension)) {
+    const { contenu, etiquette } = texteServi(fichier, racine);
+    entetes.ETag = etiquette;
+    if (req.headers['if-none-match'] === etiquette) { res.writeHead(304, entetes); return res.end(); }
+    res.writeHead(200, { ...entetes, 'Content-Length': contenu.length });
+    return res.end(req.method === 'GET' ? contenu : undefined);
+  }
+  let local = new URL(`./public${fichier}`, import.meta.url);
+  let infos;
+  if (dossierAudio && fichier.startsWith('/audio/')) {
+    const remplacement = resolve(dossierAudio, fichier.slice('/audio/'.length));
+    infos = await stat(remplacement).catch(() => null);
+    if (infos?.isFile()) local = remplacement;
+  }
+  if (typeof local !== 'string') infos = await stat(local).catch(() => null);
+  if (!infos?.isFile()) return json(res, 404, { erreur: 'Fichier introuvable.' });
+  entetes.ETag = `W/"${infos.size.toString(36)}-${Math.floor(infos.mtimeMs).toString(36)}"`;
+  if (!req.headers.range && req.headers['if-none-match'] === entetes.ETag) { res.writeHead(304, entetes); return res.end(); }
+  let debut = 0;
+  let fin = infos.size - 1;
+  let status = 200;
+  if (extension === 'mp3') {
+    entetes['Accept-Ranges'] = 'bytes';
+    if (req.headers.range) {
+      const plage = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range);
+      if (plage?.[1]) {
+        debut = Number(plage[1]);
+        if (plage[2]) fin = Math.min(Number(plage[2]), fin);
+      } else if (plage?.[2]) {
+        debut = Math.max(0, infos.size - Number(plage[2]));
+      }
+      if (!plage || (!plage[1] && !plage[2]) || debut > fin) {
+        res.writeHead(416, { ...entetes, 'Content-Range': `bytes */${infos.size}` });
+        return res.end();
+      }
+      entetes['Content-Range'] = `bytes ${debut}-${fin}/${infos.size}`;
+      status = 206;
+    }
+  }
+  res.writeHead(status, { ...entetes, 'Content-Length': fin - debut + 1 });
+  if (req.method === 'HEAD') return res.end();
+  createReadStream(local, { start: debut, end: fin }).on('error', () => res.destroy()).pipe(res);
+}
+
+// Routes d’un salon. mode « invite » = appel venu de /jouer : les règles de gerer() y refusent toute action d’hôte.
+async function routeSalon(req, res, url, code, action, mode) {
+  const salon = salons.get(code);
+  if (!salon) throw erreurHttp(404, 'Ce salon n’existe plus.');
+  if (salon.demo && req.method === 'GET') return json(res, 404, { erreur: 'Cette démo est privée.' });
+  if (salon.cloture && req.method === 'GET') throw erreurHttp(410, 'Cette partie a été terminée par l’administration.');
+  if (req.method === 'GET' && action === 'joueurs') {
+    const joueurs = salon.joueurs.filter(j => !estBot(salon, j.id) && (mode !== 'invite' || j.id !== salon.config.hote));
+    return json(res, 200, { joueurs });
+  }
+  if (req.method === 'GET' && action === 'qr') {
+    const invitation = new URL(url.searchParams.get('url'));
+    if (!['http:', 'https:'].includes(invitation.protocol) || invitation.pathname !== `/jouer/${code}` ||
+        invitation.search || invitation.hash || invitation.username || invitation.password || invitation.href.length > 250 ||
+        (adresseSite && invitation.origin !== adresseSite.origin)) throw new Error('Lien d’invitation invalide.');
+    const png = await QRCode.toBuffer(invitation.href, { width: 240, margin: 2 });
+    res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store' });
+    return res.end(png);
+  }
+  if (req.method !== 'POST') return json(res, 405, { erreur: 'Méthode invalide.' });
+  const data = await lire(req);
+  if (salons.get(code) !== salon) throw erreurHttp(404, 'Ce salon n’existe plus.');
+  return json(res, 200, gerer(salon, action, data, req.headers.authorization?.replace(/^Bearer /, ''), mode));
+}
+
+// Espace des joueurs : tout ce qui est sous /jouer, ouvert sans connexion par la passerelle.
+// Liste fermée : rejoindre un salon existant, y jouer sa place, et les fichiers de la page. Rien d’autre.
+async function espaceJoueurs(req, res, url, chemin) {
+  const lecture = ['GET', 'HEAD'].includes(req.method);
+  const page = chemin.match(/^\/(?:([A-Za-z2-9]{6})\/?)?$/);
+  if (lecture && page) {
+    if (page[1] && page[1] !== page[1].toUpperCase()) {
+      res.writeHead(301, { Location: `/jouer/${page[1].toUpperCase()}` });
+      return res.end();
+    }
+    return envoyerPage(req, res, '/jouer');
+  }
+  if (req.method === 'GET' && chemin === '/api/configuration') return json(res, 200, configuration('invite'));
+  const route = chemin.match(/^\/api\/salons\/([A-HJ-NP-Z2-9]{6})\/([a-z]+)$/);
+  if (route) return await routeSalon(req, res, url, route[1], route[2], 'invite');
+  if (lecture && fichierCommun.test(chemin)) return await servirFichier(req, res, url, chemin, '/jouer');
+  return json(res, 404, { erreur: 'Page introuvable.' });
+}
+
+// Espace de l’hôte : tout le reste, derrière la connexion de la passerelle.
+async function espaceHote(req, res, url, chemin) {
+  if (chemin === '/api/admin' || chemin.startsWith('/api/admin/')) return await admin(req, res, chemin);
+  if (req.method === 'GET' && chemin === '/api/configuration') return json(res, 200, configuration('hote'));
+  if (req.method === 'POST' && chemin === '/api/demo') {
+    await lire(req);
+    return json(res, 201, creer({ nom: 'Toi', total: 5,
+      composition: { villageois: 2, loups: 1, voyante: 1, sorciere: 1 }, maire: true, debatSecondes: dureeDebatDemo, voteSecondes: 45 }, true));
+  }
+  if (req.method === 'POST' && chemin === '/api/salons') return json(res, 201, creer(await lire(req)));
+  const route = chemin.match(/^\/api\/salons\/([A-HJ-NP-Z2-9]{6})\/([a-z]+)$/);
+  if (route) return await routeSalon(req, res, url, route[1], route[2], 'hote');
+  if (!['GET', 'HEAD'].includes(req.method)) return json(res, 404, { erreur: 'Page introuvable.' });
+  if (chemin === '/' || chemin === '/index.html') return envoyerPage(req, res, '');
+  if (fichierCommun.test(chemin) || fichierHote.test(chemin)) return await servirFichier(req, res, url, chemin, '');
+  return json(res, 404, { erreur: 'Page introuvable.' });
+}
 
 const serveur = createServer(async (req, res) => {
   try {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     const url = new URL(req.url, 'http://localhost');
+    // La passerelle choisit « ouvert » ou « connexion » sur le chemin brut : on refuse tout chemin que la
+    // normalisation changerait (/jouer/../api/admin, %2e%2e, \…), sinon il sortirait de /jouer une fois ici.
+    if (!req.url.startsWith('/') || req.url.split('?')[0] !== url.pathname) return json(res, 400, { erreur: 'Adresse invalide.' });
+    const redirection = ancienneAdresse(req, url);
+    if (redirection) {
+      res.writeHead(['GET', 'HEAD'].includes(req.method) ? 301 : 308, { Location: redirection, 'Cache-Control': 'no-store' });
+      return res.end();
+    }
     const chemin = url.pathname;
-    if (req.method === 'GET' && chemin === '/sante' && ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)) {
-      return json(res, 200, { ok: true, version });
+    if (['GET', 'HEAD'].includes(req.method) && chemin === '/sante') {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', 'X-Jeux-Version': version });
+      return res.end(req.method === 'GET' ? 'ok' : undefined);
     }
-    const mode = await modeAcces(req);
-    if (!mode) return json(res, 421, { erreur: 'Utilise le lien hôte ou le lien d’invitation.' });
-    if (chemin === '/api/admin' || chemin.startsWith('/api/admin/')) return await admin(req, res, chemin, mode);
-    if (req.method === 'GET' && chemin === '/api/configuration') {
-      return json(res, 200, { mode, version, origineInvites: acces?.invites.origin, son, prenoms: listePrenoms, ...(mode === 'hote' && { compositions }) });
-    }
-    if (req.method === 'POST' && chemin === '/api/demo') {
-      if (mode !== 'hote') throw erreurHttp(403, 'La démo est réservée à l’administration.');
-      await lire(req);
-      return json(res, 201, creer({ nom: 'Toi', total: 5,
-        composition: { villageois: 2, loups: 1, voyante: 1, sorciere: 1 }, maire: true, debatSecondes: dureeDebatDemo, voteSecondes: 45 }, true));
-    }
-    if (req.method === 'POST' && chemin === '/api/salons') {
-      if (mode === 'invite') return json(res, 403, { erreur: 'Seul le lien hôte permet de créer un salon.' });
-      return json(res, 201, creer(await lire(req)));
-    }
-    const route = chemin.match(/^\/api\/salons\/([A-Z2-9]{6})\/([a-z]+)$/);
-    if (route) {
-      const [, code, action] = route;
-      const salon = salons.get(code);
-      if (!salon) throw erreurHttp(404, 'Ce salon n’existe plus.');
-      if (salon.demo && req.method === 'GET') return json(res, 404, { erreur: 'Cette démo est privée.' });
-      if (salon.cloture && req.method === 'GET') throw erreurHttp(410, 'Cette partie a été terminée par l’administration.');
-      if (req.method === 'GET' && action === 'joueurs') {
-        const joueurs = salon.joueurs.filter(j => !estBot(salon, j.id) && (mode !== 'invite' || j.id !== salon.config.hote));
-        return json(res, 200, { joueurs });
-      }
-      if (req.method === 'GET' && action === 'qr') {
-        const invitation = new URL(url.searchParams.get('url'));
-        if (!['http:', 'https:'].includes(invitation.protocol) || invitation.pathname !== '/' ||
-            invitation.search !== `?salon=${code}` || invitation.hash || invitation.username ||
-            invitation.password || invitation.href.length > 250 || (acces && invitation.origin !== acces.invites.origin)) throw new Error('Lien d’invitation invalide.');
-        const png = await QRCode.toBuffer(invitation.href, { width: 240, margin: 2 });
-        res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store' });
-        return res.end(png);
-      }
-      if (req.method !== 'POST') return json(res, 405, { erreur: 'Méthode invalide.' });
-      const data = await lire(req);
-      if (salons.get(code) !== salon) throw erreurHttp(404, 'Ce salon n’existe plus.');
-      return json(res, 200, gerer(salon, action, data, req.headers.authorization?.replace(/^Bearer /, ''), mode));
-    }
-    const fichier = chemin === '/' ? '/index.html' : chemin;
-    if (!['GET', 'HEAD'].includes(req.method) ||
-        !/^\/(?:index\.html|(?:style|encre|polices)\.css|app\.js|icones\.svg|polices\/[a-z0-9-]+\.woff2|illustrations\/(?:roles\/)?[a-z-]+\.png|loup-garou\/roles\/[a-z-]+\.mjs|audio\/[a-z0-9-]+\.mp3)$/.test(fichier)) {
-      return json(res, 404, { erreur: 'Page introuvable.' });
-    }
-    if (fichier === '/index.html') {
-      res.writeHead(200, { 'Content-Type': formats.html, 'Cache-Control': 'no-store', 'Content-Length': Buffer.byteLength(indexHtml) });
-      return res.end(req.method === 'GET' ? indexHtml : undefined);
-    }
-    let local = new URL(`./public${fichier}`, import.meta.url);
-    let infos;
-    if (dossierAudio && fichier.startsWith('/audio/')) {
-      const remplacement = resolve(dossierAudio, fichier.slice('/audio/'.length));
-      infos = await stat(remplacement).catch(() => null);
-      if (infos?.isFile()) local = remplacement;
-    }
-    if (typeof local !== 'string') infos = await stat(local).catch(() => null);
-    if (!infos?.isFile()) return json(res, 404, { erreur: 'Fichier introuvable.' });
-    const extension = fichier.split('.').at(-1);
-    const entetes = { 'Content-Type': formats[extension], 'Cache-Control': 'no-cache' };
-    let debut = 0;
-    let fin = infos.size - 1;
-    let status = 200;
-    if (extension === 'mp3') {
-      entetes['Accept-Ranges'] = 'bytes';
-      if (req.headers.range) {
-        const plage = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range);
-        if (plage?.[1]) {
-          debut = Number(plage[1]);
-          if (plage[2]) fin = Math.min(Number(plage[2]), fin);
-        } else if (plage?.[2]) {
-          debut = Math.max(0, infos.size - Number(plage[2]));
-        }
-        if (!plage || (!plage[1] && !plage[2]) || debut > fin) {
-          res.writeHead(416, { ...entetes, 'Content-Range': `bytes */${infos.size}` });
-          return res.end();
-        }
-        entetes['Content-Range'] = `bytes ${debut}-${fin}/${infos.size}`;
-        status = 206;
-      }
-    }
-    res.writeHead(status, { ...entetes, 'Content-Length': fin - debut + 1 });
-    if (req.method === 'HEAD') return res.end();
-    createReadStream(local, { start: debut, end: fin }).on('error', () => res.destroy()).pipe(res);
+    verifierEnvoi(req);
+    if (chemin === '/jouer' || chemin.startsWith('/jouer/')) return await espaceJoueurs(req, res, url, chemin.slice('/jouer'.length) || '/');
+    return await espaceHote(req, res, url, chemin);
   } catch (error) {
     if (!res.headersSent) json(res, error.status ?? 400, { erreur: error.message });
     else res.destroy();

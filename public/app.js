@@ -7,7 +7,11 @@ const onglets = document.querySelector('#onglets');
 const feuille = document.querySelector('#feuille');
 const avis = document.querySelector('#avis');
 const nomination = document.querySelector('#nomination');
-const versionChargee = new URL(import.meta.url).searchParams.get('v');
+const versionChargee = document.querySelector('meta[name="jeux-version"]')?.content ?? null;
+// Une seule adresse : la page des joueurs vit sous /jouer (ouverte à tous), tout le reste est l’espace de l’hôte.
+const espaceJoueurs = location.pathname === '/jouer' || location.pathname.startsWith('/jouer/');
+const racine = espaceJoueurs ? '/jouer' : '';
+const adresseSalon = salle => espaceJoueurs ? `/jouer/${salle}` : `/?salon=${salle}`;
 let rechargement = false;
 let versionVueLe = Date.now();
 
@@ -38,15 +42,17 @@ const statuts = { ouvert: ['Salon ouvert', 'users'], 'en-cours': ['En cours', 'p
   terminee: ['Terminée', 'check'], cloturee: ['Clôturé', 'lock'], expire: ['Salon indisponible', 'alert'], aRecuperer: ['Place à reprendre', 'rotate'] };
 const accents = { lavande: 'Lavande', menthe: 'Menthe', or: 'Or', ambre: 'Ambre', corail: 'Corail' };
 const codeValide = /^[A-HJ-NP-Z2-9]{6}$/;
-const cleSession = code => `jeux-session-${code}`;
-const cleSalons = 'jeux-salons';
+// Les places des joueurs et celles de l’hôte sont rangées à part : un même navigateur peut servir aux deux.
+const prefixe = espaceJoueurs ? 'jeux-jouer-' : 'jeux-';
+const cleSession = code => `${prefixe}session-${code}`;
+const cleSalons = `${prefixe}salons`;
 const cleFavoris = 'jeux-compositions';
-const hebergement = await fetch('/api/configuration', { signal: AbortSignal.timeout(5000) })
+const hebergement = await fetch(`${racine}/api/configuration`, { signal: AbortSignal.timeout(5000) })
   .then(reponse => reponse.ok ? reponse.json() : {}).catch(() => ({}));
-const enInvite = hebergement.mode === 'invite';
-const enHote = hebergement.mode === 'hote';
+const enInvite = espaceJoueurs;
+const enHote = !espaceJoueurs && hebergement.mode === 'hote';
 let compositionsPartagees = hebergement.compositions ?? [];
-const cleReprise = code => `jeux-reprise-${code}`;
+const cleReprise = code => `${prefixe}reprise-${code}`;
 const lecteur = new Audio();
 // Deux échantillons silencieux amorcent le lecteur pendant le geste de l’hôte.
 const silence = 'data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQIAAACAgA==';
@@ -65,12 +71,12 @@ try { connus = JSON.parse(sauvegarde.lire(cleSalons)) ?? {}; } catch { connus = 
 if (!connus || typeof connus !== 'object' || Array.isArray(connus)) connus = {};
 try {
   for (const cle of Object.keys(localStorage)) {
-    const ancien = cle.match(/^jeux-session-([A-HJ-NP-Z2-9]{6})$/)?.[1];
+    const ancien = cle.startsWith(prefixe + 'session-') && cle.slice(prefixe.length).match(/^session-([A-HJ-NP-Z2-9]{6})$/)?.[1];
     if (ancien && !connus[ancien]) connus[ancien] = { code: ancien };
   }
 } catch {}
 const url = new URL(location.href);
-const entree = (url.searchParams.get('salon') ?? '').toUpperCase();
+const entree = ((espaceJoueurs ? location.pathname.match(/^\/jouer\/([^/]+)\/?$/)?.[1] : url.searchParams.get('salon')) ?? '').toUpperCase();
 let code = codeValide.test(entree) ? entree : '';
 let token = code ? sauvegarde.lire(cleSession(code)) : null;
 let zone = token ? 'partie' : url.searchParams.get('vue') === 'salons' ? 'salons' : enHote && !code ? 'admin' : 'accueil';
@@ -97,13 +103,13 @@ let accent = sauvegarde.lire('jeux-accent');
 if (!Object.hasOwn(accents, accent)) accent = 'lavande';
 
 const echapper = valeur => String(valeur ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-const icone = (nom, taille = 20) => `<svg class="i s${taille}" aria-hidden="true"><use href="/icones.svg#i-${nom}"></use></svg>`;
-const marque = `<a class="brand" href="/" data-action="accueil"><span class="embleme">${icone('moon', 22)}</span><span class="wm">Jeux</span></a>`;
-const medaille = '<img class="medaille" src="/illustrations/medaillon-maire.png" alt="Maire">';
+const icone = (nom, taille = 20) => `<svg class="i s${taille}" aria-hidden="true"><use href="${racine}/icones.svg#i-${nom}"></use></svg>`;
+const marque = `<a class="brand" href="${racine || '/'}" data-action="accueil"><span class="embleme">${icone('moon', 22)}</span><span class="wm">Jeux</span></a>`;
+const medaille = `<img class="medaille" src="${racine}/illustrations/medaillon-maire.png" alt="Maire">`;
 const art = nom => {
   const image = roles[nom]?.art;
   // Le dos de carte reste dessous tant que l’illustration d’un nouveau rôle n’est pas encore importée.
-  const style = image ? ` style="background-image: url('/illustrations/${image.image}'), url('/illustrations/cartes-et-ambiances.png'); background-size: ${image.taille ?? 'cover'}, 300% auto; background-position: ${image.position ?? 'center'}, left bottom"` : '';
+  const style = image ? ` style="background-image: url('${racine}/illustrations/${image.image}'), url('${racine}/illustrations/cartes-et-ambiances.png'); background-size: ${image.taille ?? 'cover'}, 300% auto; background-position: ${image.position ?? 'center'}, left bottom"` : '';
   return `<span class="art art-${nom}"${style} aria-hidden="true"></span>`;
 };
 const choixPrenom = `<div class="champ-jeu"><label for="prenom-salon">Ton prénom</label><select id="prenom-salon" name="prenom" required>
@@ -153,11 +159,11 @@ function enregistrer(session) {
   sauvegarde.ecrire(cleSession(code), token);
   sauvegarde.oublier(cleReprise(code));
   memoriser({ code });
-  history.replaceState(null, '', `?salon=${code}`);
+  history.replaceState(null, '', adresseSalon(code));
 }
 
 async function api(action, data, identifiant = token, salle = code) {
-  const base = action ? `/api/salons/${salle}/${action}` : '/api/salons';
+  const base = action ? `${racine}/api/salons/${salle}/${action}` : '/api/salons';
   const options = data === undefined ? {} : {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...(identifiant && { Authorization: `Bearer ${identifiant}` }) },
@@ -233,7 +239,7 @@ function pisteSuivante() {
   const fichier = evenement ? configurationSon.associations[evenement] ?? `${evenement}.mp3` : null;
   lecture = true;
   reglerVolume(lecteur, configurationSon.volume);
-  lecteur.src = fichier ? `/audio/${encodeURIComponent(fichier)}` : silence;
+  lecteur.src = fichier ? `${racine}/audio/${encodeURIComponent(fichier)}` : silence;
   lecteur.onplaying = () => {
     if (id === piste && lecture && annonce) signalerAnnonce(true);
   };
@@ -380,7 +386,7 @@ async function synchroniser() {
       etat = null;
       if (incident.status === 404) {
         code = '';
-        history.replaceState(history.state, '', '/');
+        history.replaceState(history.state, '', racine || '/');
       }
       if (zone !== 'admin') zone = 'accueil';
       son = false;
@@ -462,7 +468,7 @@ function afficheScene(classe, titre, texte, boutons = '', note = '') {
 function accueil() {
   const creerSalon = enInvite ? '' : action('Créer un salon', 'plus', 'creer', 'pri');
   const rejoindreSalon = enHote
-    ? `<a class="btn sur-image" href="${echapper(hebergement.origineInvites)}">${icone('arrow', 18)}Accès invité</a>`
+    ? `<a class="btn sur-image" href="/jouer">${icone('arrow', 18)}Page des joueurs</a>`
     : action('Rejoindre', 'arrow', 'rejoindre', enInvite ? 'pri' : 'sur-image');
   const demo = enHote ? action('Essayer la démo', 'play', 'demo', 'sur-image') : '';
   const lien = code ? `Invitation au salon <strong>${code}</strong>.` : 'Une carte et des votes privés sur chaque téléphone.';
@@ -491,7 +497,7 @@ function carteSalon(salon) {
     <h3>${salon.demo ? 'Démo' : 'Salon'} <span class="mono">${echapper(salon.code)}</span></h3><small class="soft">${details.map(echapper).join(' · ')}</small>
     </div>${pastille(label, ic, salon.statut === 'pause' ? 'pause' : salon.statut === 'expire' ? 'danger' : '')}
     ${salon.statut === 'expire' ? action('Retirer', 'x', 'oublier', 'gh', `data-code="${echapper(salon.code)}"`)
-      : `<a class="btn" href="/?salon=${echapper(salon.code)}">${icone('arrow', 18)}${salon.statut === 'aRecuperer' ? 'Récupérer' : 'Ouvrir'}</a>`}</article>`;
+      : `<a class="btn" href="${echapper(adresseSalon(salon.code))}">${icone('arrow', 18)}${salon.statut === 'aRecuperer' ? 'Récupérer' : 'Ouvrir'}</a>`}</article>`;
 }
 
 function mesSalons() {
@@ -534,9 +540,10 @@ function demandes() {
 }
 
 function invitation() {
-  const url = new URL(`/?salon=${code}`, hebergement.origineInvites ?? location.origin);
+  // Le QR code et le lien mènent toujours à la page des joueurs : JEUX_URL + /jouer/<salon>.
+  const url = new URL(`/jouer/${code}`, hebergement.adresseJoueurs ?? location.origin);
   return `<div class="invitation">
-    <img class="qr" width="112" height="112" alt="QR code du salon ${code}" src="/api/salons/${code}/qr?url=${encodeURIComponent(url.href)}">
+    <img class="qr" width="112" height="112" alt="QR code du salon ${code}" src="${racine}/api/salons/${code}/qr?url=${encodeURIComponent(url.href)}">
     <div><p class="muted">Code du salon</p><strong class="code-jeu mono">${code}</strong>
     ${action('Copier le lien', 'copy', 'copier', '', `data-url="${echapper(url.href)}"`)}</div></div>`;
 }
@@ -1301,7 +1308,7 @@ function recherche() {
     ...(!etat && !enHote ? [['Rejoindre une partie', 'arrow', 'data-action="rejoindre"']] : []),
     ...(etat ? [['Salon ou partie', 'moon', 'data-nav="partie"'], ['Invitation', 'share', 'data-action="invitation"']] : []),
     ...(etat?.partie ? [['Ma carte', 'layers', 'data-nav="carte"'], ['Journal', 'list', 'data-nav="journal"']] : []),
-    ...(enHote ? [['Administration', 'shield', 'data-nav="admin"']] : []),
+    ...(enHote ? [['Administration', 'shield', 'data-nav="admin"'], ['Réglages et écran d’accueil', 'gear', 'data-action="installer"']] : []),
     ['Apparence', 'palette', 'data-action="apparence"'], ['Comment jouer', 'help', 'data-action="regles"'],
     ...Object.entries(roles).map(([id, role]) => [role.nom, 'layers', `data-action="role" data-role="${id}"`]),
   ];
@@ -1310,6 +1317,66 @@ function recherche() {
     <div class="recherche-resultats">${raccourcis.map(([texte, nom, attributs]) => `
       <button type="button" class="pal-it" data-resultat ${attributs}><span class="ico">${icone(nom, 18)}</span><span class="tx">${texte}</span></button>`).join('')}
       <p class="soft resultat-vide" data-recherche-vide hidden>Aucun résultat.</p></div>`;
+}
+
+// Réglages de l’hôte : installer Jeux sur l’écran d’accueil et se déconnecter de la passerelle.
+const lienDeconnexion = hebergement.deconnexion ?? '/outpost.goauthentik.io/sign_out';
+let invitationInstallation = null;
+const appliOuverte = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+
+function etatInstallation() {
+  if (appliOuverte()) return 'Jeux est ouvert comme une appli sur cet appareil.';
+  if (invitationInstallation) return 'Ton navigateur propose d’installer Jeux : touche « Installer ».';
+  return 'Suis les étapes de ton appareil ci-dessous.';
+}
+
+function reglagesSite() {
+  const etape = (titre, texte) => `<details><summary>${icone('help')}${titre}${icone('chev', 18).replace('class="i s18"', 'class="i s18 chev"')}</summary><p>${texte}</p></details>`;
+  return `<div class="options">
+    <p class="lbl-mono">Ajouter à l’écran d’accueil</p>
+    <p class="soft">Jeux s’installe comme une appli, sans store, sur le téléphone et sur l’ordinateur. Il s’ouvre alors en plein écran avec son icône.</p>
+    <p class="notice" data-etat-installation>${etatInstallation()}</p>
+    <button type="button" class="btn pri" data-action="installer-appli" ${invitationInstallation ? '' : 'hidden'}>${icone('download', 18)}Installer</button>
+    <div class="faq">
+      ${etape('Sur iPhone ou iPad (Safari)', 'Ouvre Jeux dans Safari, touche le bouton Partager (le carré avec une flèche vers le haut), puis « Sur l’écran d’accueil » et « Ajouter ».')}
+      ${etape('Sur Android (Chrome)', 'Touche le bouton « Installer » ci-dessus. S’il n’apparaît pas : le menu ⋮ en haut à droite, puis « Installer l’application » (ou « Ajouter à l’écran d’accueil »).')}
+      ${etape('Sur l’ordinateur (Chrome ou Edge)', 'Clique « Installer » ci-dessus, ou l’icône d’installation au bout de la barre d’adresse (un écran avec une flèche). Sinon, dans le menu du navigateur : « Installer Jeux » (Chrome) ou « Applications » puis « Installer ce site en tant qu’application » (Edge).')}
+    </div>
+    <p class="lbl-mono">Compte</p>
+    <p class="soft">La connexion passe par la passerelle de super-nono.cc. Se déconnecter ferme la session sur tous les sites de la passerelle.</p>
+    <a class="btn gh" href="${echapper(lienDeconnexion)}">${icone('logout', 18)}Se déconnecter</a>
+  </div>`;
+}
+
+function actualiserInstallation() {
+  if (feuille.dataset.type !== 'installer' || !feuille.open) return;
+  const etatTexte = feuille.querySelector('[data-etat-installation]');
+  const bouton = feuille.querySelector('[data-action="installer-appli"]');
+  if (etatTexte) etatTexte.textContent = etatInstallation();
+  if (bouton) bouton.hidden = !invitationInstallation;
+}
+
+async function installerAppli() {
+  const invitation = invitationInstallation;
+  if (!invitation) return;
+  invitationInstallation = null;
+  invitation.prompt();
+  const { outcome } = await invitation.userChoice.catch(() => ({}));
+  actualiserInstallation();
+  if (outcome === 'accepted') afficherAvis('Jeux est ajouté à ton appareil.', 5000);
+}
+
+if (!espaceJoueurs) {
+  addEventListener('beforeinstallprompt', event => {
+    event.preventDefault();
+    invitationInstallation = event;
+    actualiserInstallation();
+  });
+  addEventListener('appinstalled', () => {
+    invitationInstallation = null;
+    actualiserInstallation();
+  });
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 }
 
 function contenuFeuille(type, contexte) {
@@ -1348,6 +1415,7 @@ function contenuFeuille(type, contexte) {
         <button class="btn pri" data-envoi>${icone(supprimer ? 'trash' : 'lock', 18)}${supprimer ? 'Supprimer' : 'Terminer'} le salon ${salle}</button></form>`];
     }
     case 'rechercher': return ['Rechercher', recherche()];
+    case 'installer': return ['Réglages', reglagesSite()];
     case 'plus': {
       const tuile = (texte, nom, id) => `<button type="button" class="qt" data-action="${id}">${icone(nom, 22)}${texte}</button>`;
       if (interfaceJoueur()) return ['Plus', `<div class="menu-plus">
@@ -1356,6 +1424,8 @@ function contenuFeuille(type, contexte) {
       return ['Plus', `<div class="q-tuiles plus-t menu-plus-tuiles">
         ${tuile('Mes salons', 'users', 'liste')}${tuile('Apparence', 'palette', 'apparence')}
         ${tuile('Comment jouer', 'help', 'regles')}${tuile('Rechercher', 'search', 'rechercher')}</div>
+        ${enHote ? `<div class="menu-plus">${action('Réglages et écran d’accueil', 'gear', 'installer')}
+        <a class="btn gh" href="${echapper(lienDeconnexion)}">${icone('logout', 18)}Se déconnecter</a></div>` : ''}
         ${etat && etat.resume.statut !== 'cloturee' ? `<div class="menu-plus">${!etat.demo ? action('Inviter ou récupérer une place', 'share', 'invitation') : ''}
         ${etat.hote && !etat.demo && etat.joueurs.some(j => !j.bot && j.id !== etat.hoteId) ? action('Choisir un co-hôte', 'users', 'cohote') : ''}
         ${action('Quitter l’écran', 'logout', 'sortir', 'gh')}</div>` : ''}`];
@@ -1476,7 +1546,7 @@ async function sortir() {
     feuille.close();
     document.body.classList.remove('avec-feuille');
   }
-  history.replaceState(null, '', '/?vue=salons');
+  history.replaceState(null, '', `${racine}/?vue=salons`);
   naviguer('salons');
   if (salle && !connus[salle]) memoriser({ code: salle });
 }
@@ -1665,7 +1735,7 @@ document.addEventListener('submit', event => {
     } else if (actionForm === 'recuperer') {
       reprise = (await api('recuperer', { joueur: data.get('joueur') })).secret;
       sauvegarde.ecrire(cleReprise(code), reprise);
-      history.replaceState(history.state, '', `?salon=${code}`);
+      history.replaceState(history.state, '', adresseSalon(code));
       afficherContenuFeuille('reprise');
       return;
     } else {
@@ -1712,7 +1782,7 @@ document.addEventListener('click', event => {
   if (id === 'confirmer-maj') return ouvrirFeuille('confirmer-maj');
   if (id === 'creer' && enInvite) return;
   if (id === 'rejoindre' && enHote) {
-    location.assign(new URL(code ? `/?salon=${code}` : '/', hebergement.origineInvites));
+    location.assign(code ? `/jouer/${code}` : '/jouer');
     return;
   }
   if (id === 'ouvrir-carte') return naviguer('carte');
@@ -1727,7 +1797,8 @@ document.addEventListener('click', event => {
     return;
   }
   if (id === 'fermer') return fermerFeuille();
-  if (['creer', 'reglages', 'rejoindre', 'apparence', 'plus', 'regles', 'invitation', 'role', 'rechercher', 'cohote'].includes(id)) {
+  if (id === 'installer-appli') return installerAppli();
+  if (['creer', 'reglages', 'rejoindre', 'apparence', 'plus', 'regles', 'invitation', 'role', 'rechercher', 'cohote', 'installer'].includes(id)) {
     return ouvrirFeuille(id, cible.dataset.role);
   }
   if (id === 'accent') {
@@ -1815,7 +1886,7 @@ document.addEventListener('click', event => {
     if (id === 'essayer-son') {
       const form = cible.closest('form');
       const lecteurTest = form.querySelector('[data-lecteur-son]');
-      lecteurTest.src = `/audio/${encodeURIComponent(form.elements.mp3.value || form.elements.evenement.value + '.mp3')}`;
+      lecteurTest.src = `${racine}/audio/${encodeURIComponent(form.elements.mp3.value || form.elements.evenement.value + '.mp3')}`;
       reglerVolume(lecteurTest, Number(form.elements.volume.value));
       lecteurTest.hidden = false;
       await lecteurTest.play();
@@ -1895,7 +1966,7 @@ setInterval(() => {
   if (['accueil', 'salons'].includes(zone) && Date.now() - actualiseLe > 10_000) actualiserListe();
   if (zone === 'admin' && maintenanceEnCours() && !envoi) chargerAdmin();
   // Une page sans salon ni admin ouverts interroge quand même le serveur pour repérer une nouvelle version.
-  if (Date.now() - versionVueLe > 20_000) requete('/api/configuration').catch(() => {});
+  if (Date.now() - versionVueLe > 20_000) requete(`${racine}/api/configuration`).catch(() => {});
 }, 1000);
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) {

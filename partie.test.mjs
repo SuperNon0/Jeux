@@ -5,7 +5,6 @@ import { request } from 'node:http';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { test } from 'node:test';
 import { Partie, verifierConfiguration } from './partie.mjs';
 import { annonceElimination, prenoms, roles, votePasse } from './regles.mjs';
@@ -44,8 +43,11 @@ test('partie complète sur cinq sessions, avec reprise privée, départages et s
   t.after(() => serveur.kill());
   const [message] = await once(serveur.stdout, 'data');
   const origine = `http://127.0.0.1:${String(message).match(/port (\d+)/)[1]}`;
+  let jetonHote;
+  // Les joueurs passent par /jouer (ouvert à tous), l’hôte par le reste du site (derrière la passerelle).
   async function post(chemin, data = {}, token, statut = 200) {
-    const response = await fetch(origine + '/api/salons' + chemin, {
+    const espace = chemin.endsWith('/rejoindre') || (token && token !== jetonHote) ? '/jouer' : '';
+    const response = await fetch(origine + espace + '/api/salons' + chemin, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...(token && { Authorization: `Bearer ${token}` }) },
       body: JSON.stringify(data),
@@ -58,17 +60,18 @@ test('partie complète sur cinq sessions, avec reprise privée, départages et s
     nom: 'Alice', total: 5, maire: true, discret: true,
     composition: { villageois: 1, loups: 1, voyante: 1, sorciere: 1, chasseur: 1 },
   }, undefined, 201);
+  jetonHote = hote.token;
   const room = '/' + hote.code + '/';
   const clients = [hote];
   for (const nom of ['Bastien', 'Camille', 'Diane', 'Élie']) clients.push(await post(room + 'rejoindre', { nom }));
-  const invitation = origine + '/?salon=' + hote.code;
-  const qr = await fetch(origine + '/api/salons' + room + 'qr?url=' + encodeURIComponent(invitation));
+  const invitation = origine + '/jouer/' + hote.code;
+  const qr = await fetch(origine + '/jouer/api/salons' + room + 'qr?url=' + encodeURIComponent(invitation));
   assert.equal(qr.headers.get('content-type'), 'image/png');
   assert.equal((await qr.arrayBuffer()).byteLength > 500, true);
   const index = await fetch(origine + '/');
   const page = await index.text();
   assert.match(page, /Loup-Garou/);
-  assert.match(page, /src="\/app\.js\?v=\d+\.\d+\.\d+"/);
+  assert.match(page, /src="\/app\.js\?v=[0-9a-f]{12}"/);
   assert.equal(index.headers.get('cache-control'), 'no-store');
   const audio = await fetch(origine + '/audio/le-village-sendort.mp3', { headers: { Range: 'bytes=0-2' } });
   assert.equal(audio.status, 206);
@@ -601,33 +604,17 @@ test('une seconde égalité sans maire peut être départagée au tirage', () =>
 });
 
 
-test('l’administration Cloudflare réserve les démos, les réglages, les salons et la mise à jour au lien hôte', async t => {
+test('une seule adresse : /jouer ne donne jamais accès aux actions de l’hôte, le reste est l’espace hôte', async t => {
   const horloge = await horlogeDeTest(t);
-  const equipe = 'https://test.cloudflareaccess.com';
-  const aud = 'audience-de-test';
-  const hote = 'hote.example.test';
-  const invite = 'jouer.example.test';
-  const { publicKey, privateKey } = await generateKeyPair('RS256');
-  const cle = { ...(await exportJWK(publicKey)), kid: 'test', alg: 'RS256', use: 'sig' };
-  const ticket = audience => new SignJWT({}).setProtectedHeader({ alg: 'RS256', kid: 'test' }).setIssuer(equipe)
-    .setAudience(audience).setSubject('administration').setIssuedAt().setExpirationTime('2m').sign(privateKey);
-  const jeton = await ticket(aud);
-  const fauxJeton = await ticket('autre-audience');
-
+  const site = 'jeux.example.test';
   const dossier = await mkdtemp(join(tmpdir(), 'jeux-admin-test-'));
   await mkdir(join(dossier, 'audio'));
   await mkdir(join(dossier, 'maintenance', 'commandes'), { recursive: true });
-  const interception = `data:text/javascript,${encodeURIComponent(`
-    const fetchOriginal = globalThis.fetch;
-    globalThis.fetch = (url, options) => String(url) === '${equipe}/cdn-cgi/access/certs'
-      ? Promise.resolve(Response.json({keys: [${JSON.stringify(cle)}]})) : fetchOriginal(url, options);
-  `)}`;
   let serveur;
   let adresse;
   async function demarrer() {
-    serveur = spawn(process.execPath, ['--import', interception, '--import', horloge.module, 'serveur.mjs'], { env: {
-      ...process.env, PORT: '0', HOST: '127.0.0.1', JEUX_ETAT: dossier,
-      JEUX_URL_HOTE: `https://${hote}`, JEUX_URL_INVITES: `https://${invite}`, CF_ACCESS_TEAM_DOMAIN: equipe, CF_ACCESS_AUD: aud,
+    serveur = spawn(process.execPath, ['--import', horloge.module, 'serveur.mjs'], { env: {
+      ...process.env, PORT: '0', HOST: '127.0.0.1', JEUX_ETAT: dossier, JEUX_URL: `https://${site}`,
     } });
     const [message] = await once(serveur.stdout, 'data');
     adresse = `http://127.0.0.1:${String(message).match(/port (\d+)/)[1]}`;
@@ -639,53 +626,135 @@ test('l’administration Cloudflare réserve les démos, les réglages, les salo
   }
   t.after(async () => { if (serveur?.exitCode === null) await arreter(); await rm(dossier, { recursive: true, force: true }); });
   await demarrer();
-  async function appel(chemin, { domaine = hote, jwt = domaine === hote ? jeton : undefined, donnees, token, audio, origin } = {}) {
-    const entetes = { Host: domaine };
-    if (jwt) entetes['Cf-Access-Jwt-Assertion'] = jwt;
+  // joueur: true → la requête passe par /jouer, comme un téléphone qui a scanné le QR code (sans connexion).
+  async function appel(chemin, { domaine = site, joueur = false, donnees, token, audio, origin, entetes: autres = {}, methode } = {}) {
+    const entetes = { Host: domaine, ...autres };
     if (token) entetes.Authorization = `Bearer ${token}`;
     if (origin) entetes.Origin = origin;
     if (donnees) entetes['Content-Type'] = 'application/json';
     if (audio) entetes['Content-Type'] = 'audio/mpeg';
     return new Promise((resoudre, rejeter) => {
-      const requete = request(adresse + chemin, { method: audio ? 'PUT' : donnees ? 'POST' : 'GET', headers: entetes }, async reponse => {
+      // Chemin envoyé tel quel (sans normalisation), comme un client forgé pourrait le faire.
+      const { hostname, port } = new URL(adresse);
+      const requete = request({ hostname, port, path: (joueur ? '/jouer' : '') + chemin, method: methode ?? (audio ? 'PUT' : donnees ? 'POST' : 'GET'), headers: entetes }, async reponse => {
         const fragments = [];
         for await (const fragment of reponse) fragments.push(fragment);
-        resoudre(new Response(Buffer.concat(fragments), { status: reponse.statusCode, headers: reponse.headers }));
+        resoudre(new Response([204, 304].includes(reponse.statusCode) ? null : Buffer.concat(fragments), { status: reponse.statusCode, headers: reponse.headers }));
       });
       requete.on('error', rejeter);
       requete.end(audio ?? (donnees ? JSON.stringify(donnees) : undefined));
     });
   }
 
-  assert.equal((await appel('/api/admin', { jwt: '' })).status, 403);
-  assert.equal((await appel('/api/admin', { jwt: fauxJeton })).status, 403);
-  assert.equal((await appel('/api/admin', { domaine: invite, jwt: jeton })).status, 403);
-  assert.equal((await appel('/api/configuration', { domaine: invite })).status, 200);
-  assert.equal((await appel('/api/configuration', { domaine: 'autre.example.test' })).status, 421);
+  // Les routes d’administration n’existent pas sous /jouer, même avec de faux en-têtes de la passerelle.
+  const fauxAdmin = { 'X-Authentik-Email': 'pirate@exemple.fr', 'X-Authentik-Groups': 'authentik Admins', 'X-Passerelle-Cle': 'devine' };
+  assert.equal((await appel('/api/admin', { joueur: true })).status, 404);
+  assert.equal((await appel('/api/admin', { joueur: true, entetes: fauxAdmin })).status, 404);
+  assert.equal((await appel('/api/admin')).status, 200);
+  // Un chemin que la normalisation ferait sortir de /jouer est refusé.
+  for (const chemin of ['/jouer/../api/admin', '/jouer/%2e%2e/api/admin', '/jouer/./../api/admin']) {
+    assert.equal((await appel(chemin)).status, 400, chemin);
+  }
+  assert.equal((await appel('/jouer%2f..%2fapi%2fadmin')).status, 404);
+  assert.equal((await appel('/api/configuration', { joueur: true })).status, 200);
+  assert.equal((await (await appel('/api/configuration', { joueur: true })).json()).mode, 'invite');
+  assert.equal((await (await appel('/api/configuration')).json()).mode, 'hote');
+  assert.equal((await (await appel('/api/configuration')).json()).deconnexion, '/outpost.goauthentik.io/sign_out');
+  assert.equal((await (await appel('/api/configuration', { joueur: true })).json()).deconnexion, undefined);
+  assert.equal((await appel('/api/configuration', { domaine: 'autre.example.test' })).status, 200);
+  // Anciennes adresses : renvoyées vers l’adresse unique, en gardant le salon.
+  const ancienJoueur = await appel('/?salon=ABCDEF', { domaine: 'jouer.super-nono.cc' });
+  assert.equal(ancienJoueur.status, 301);
+  assert.equal(ancienJoueur.headers.get('location'), `https://${site}/jouer/ABCDEF`);
+  assert.equal((await appel('/', { domaine: 'jouer.super-nono.cc' })).headers.get('location'), `https://${site}/jouer`);
+  assert.equal((await appel('/?vue=salons', { domaine: 'hote-jeux.super-nono.cc' })).headers.get('location'), `https://${site}/?vue=salons`);
+  assert.equal((await appel('/api/salons', { domaine: 'hote-jeux.super-nono.cc', donnees: {} })).status, 308);
+  // /sante, le manifeste, les icônes et le service worker répondent (la passerelle les laisse passer).
+  const sante = await appel('/sante');
+  assert.equal(sante.status, 200);
+  assert.equal(await sante.text(), 'ok');
+  for (const [chemin, type] of [['/manifest.webmanifest', 'application/manifest+json'], ['/sw.js', 'text/javascript'],
+    ['/apple-touch-icon.png', 'image/png'], ['/favicon.ico', 'image/x-icon'], ['/icones/icone-192.png', 'image/png'],
+    ['/icones/icone-512.png', 'image/png'], ['/icones/icone-512-maskable.png', 'image/png']]) {
+    const reponse = await appel(chemin);
+    assert.equal(reponse.status, 200, chemin);
+    assert.ok(reponse.headers.get('content-type').startsWith(type), chemin);
+  }
+  const manifeste = await (await appel('/manifest.webmanifest')).json();
+  assert.equal(manifeste.start_url, '/');
+  assert.equal(manifeste.scope, '/');
+  assert.equal(manifeste.display, 'standalone');
+  assert.deepEqual(manifeste.icons.map(icone => `${icone.sizes} ${icone.purpose}`), ['192x192 any', '512x512 any', '512x512 maskable']);
+  assert.match(await (await appel('/sw.js')).text(), /const VERSION = '\d+\.\d+\.\d+-[0-9a-f]{12}';/);
+  // L’appli sur l’écran d’accueil reste côté hôte : rien de tout ça sous /jouer, sauf le favicon.
+  for (const chemin of ['/manifest.webmanifest', '/sw.js', '/apple-touch-icon.png']) {
+    assert.equal((await appel(chemin, { joueur: true })).status, 404, chemin);
+  }
+  assert.equal((await appel('/favicon.ico', { joueur: true })).status, 200);
+  // Pages : la page des joueurs ne charge que des fichiers sous /jouer, avec l’empreinte ?v=.
+  const pageJoueur = await (await appel('/ABCDEF', { joueur: true })).text();
+  const liens = [...pageJoueur.matchAll(/(?:src|href)="([^"#]+)"/g)].map(([, lien]) => lien);
+  assert.ok(liens.length >= 6);
+  for (const lien of liens) assert.match(lien, /^\/jouer\//, lien);
+  assert.doesNotMatch(pageJoueur, /manifest/);
+  const pageHote = await (await appel('/')).text();
+  const empreinte = pageHote.match(/app\.js\?v=([0-9a-f]{12})/)[1];
+  for (const fichier of ['polices.css', 'encre.css', 'style.css', 'app.js']) assert.ok(pageHote.includes(`/${fichier}?v=${empreinte}`), fichier);
+  assert.match(pageHote, /<link rel="manifest" href="\/manifest\.webmanifest">/);
+  assert.match(pageHote, /<link rel="apple-touch-icon" href="\/apple-touch-icon\.png">/);
+  assert.match(pageHote, /<meta name="theme-color"/);
+  assert.equal((await appel(`/app.js?v=${empreinte}`)).headers.get('cache-control'), 'public, max-age=31536000, immutable');
+  assert.equal((await appel('/app.js')).headers.get('cache-control'), 'no-cache');
+  assert.equal((await appel('/app.js?v=ancienne')).headers.get('cache-control'), 'no-cache');
+  const etiquette = (await appel('/style.css')).headers.get('etag');
+  assert.equal((await appel('/style.css', { entetes: { 'If-None-Match': etiquette } })).status, 304);
+  assert.match(await (await appel(`/app.js?v=${empreinte}`, { joueur: true })).text(), new RegExp(`roles/index\\.mjs\\?v=${empreinte}'`));
+  assert.match(await (await appel('/style.css', { joueur: true })).text(), /url\('\/jouer\/illustrations\//);
+  assert.equal((await appel('/AB', { joueur: true })).status, 404);
+  assert.equal((await appel('/inconnu', { joueur: true })).status, 404);
+  assert.equal((await appel('/abcdef', { joueur: true })).headers.get('location'), '/jouer/ABCDEF');
+
   const regles = { nom: 'Admin', total: 5, composition: { villageois: 4, loups: 1 } };
-  assert.equal((await appel('/api/salons', { domaine: invite, donnees: regles })).status, 403);
-  assert.equal((await appel('/api/salons', { donnees: regles, origin: `https://${invite}` })).status, 403);
+  assert.equal((await appel('/api/salons', { joueur: true, donnees: regles })).status, 404);
+  assert.equal((await appel('/api/salons', { donnees: regles, origin: 'https://autre.example.test' })).status, 403);
+  assert.equal((await appel('/api/salons', { donnees: regles, origin: `https://${site}` })).status, 201);
   const hoteSalon = await (await appel('/api/salons', { donnees: regles })).json();
   const room = `/api/salons/${hoteSalon.code}/`;
-  assert.equal((await appel(room + 'etat', { domaine: invite, token: hoteSalon.token, donnees: {} })).status, 403);
-  const inviteSalon = await appel(room + 'rejoindre', { domaine: invite, donnees: { nom: 'Invité' } });
+  assert.equal((await appel(room + 'etat', { joueur: true, token: hoteSalon.token, donnees: {} })).status, 403);
+  assert.equal((await appel(room + 'rejoindre', { donnees: { nom: 'Pas ici' } })).status, 403);
+  const inviteSalon = await appel(room + 'rejoindre', { joueur: true, donnees: { nom: 'Invité' } });
   assert.equal(inviteSalon.status, 200);
-  const lien = `/?salon=${hoteSalon.code}`;
-  for (const [domaine, code] of [[hote, 400], [invite, 200]]) {
-    assert.equal((await appel(room + 'qr?url=' + encodeURIComponent(`https://${domaine}${lien}`))).status, code);
+  for (const [lien, code] of [[`https://${site}/jouer/${hoteSalon.code}`, 200], [`https://autre.example.test/jouer/${hoteSalon.code}`, 400],
+    [`https://${site}/?salon=${hoteSalon.code}`, 400], [`https://${site}/jouer/${hoteSalon.code}?x=1`, 400]]) {
+    assert.equal((await appel(room + 'qr?url=' + encodeURIComponent(lien))).status, code, lien);
+    assert.equal((await appel(room + 'qr?url=' + encodeURIComponent(lien), { joueur: true })).status, code, lien);
   }
+  // Toutes les actions de l’hôte sont refusées depuis /jouer, même avec une vraie session de joueur.
+  const sessionJoueur = await inviteSalon.clone().json();
+  const listeHote = await (await appel(room + 'joueurs', { joueur: true })).json();
+  assert.ok(!listeHote.joueurs.some(j => j.nom === 'Admin'));
+  const idHote = (await (await appel(room + 'etat', { token: hoteSalon.token, donnees: {} })).json()).joueur;
+  for (const [action, donnees] of [['lancer', {}], ['reglages', regles], ['ajouterbot', {}], ['retirerbot', { joueur: idHote }],
+    ['cohote', { joueur: idHote }], ['decision', { id: 'x', accepte: true }], ['narration', { active: true }],
+    ['causes', { visibles: true }], ['retour', {}], ['inconnue', {}]]) {
+    assert.equal((await appel(room + action, { joueur: true, token: sessionJoueur.token, donnees })).status, 403, action);
+    assert.equal((await appel(room + action, { joueur: true, token: hoteSalon.token, donnees })).status, 403, action);
+  }
+  assert.equal((await appel(room + 'recuperer', { joueur: true, donnees: { joueur: idHote } })).status, 403);
+  assert.equal((await appel(room + 'pause', { joueur: true, token: sessionJoueur.token, donnees: {} })).status, 403);
+  assert.equal((await appel(room + 'chronometre', { joueur: true, token: sessionJoueur.token, donnees: { annonce: 1 } })).status, 403);
   const avant = await (await appel('/api/admin')).json();
   assert.equal(avant.salons[0].code, hoteSalon.code);
   assert.equal(avant.salons[0].joueurs, 2);
   assert.equal(avant.audios.length, (await readdir(new URL('./public/audio/', import.meta.url))).length);
   assert.ok(avant.annonces.includes('victoire-amoureux'));
-  const illustration = await appel('/illustrations/roles-extension.png', { domaine: invite });
+  const illustration = await appel('/illustrations/roles-extension.png', { joueur: true });
   assert.equal(illustration.headers.get('content-type'), 'image/png');
   assert.equal(illustration.status, 200);
 
   const cheminAudio = '/api/admin/audio/test-annonce.mp3';
   const fichier = await readFile(new URL('./public/audio/le-village-sendort.mp3', import.meta.url));
-  assert.equal((await appel(cheminAudio, { domaine: invite, audio: fichier })).status, 403);
+  assert.equal((await appel(cheminAudio, { joueur: true, audio: fichier })).status, 404);
   assert.equal((await appel(cheminAudio, { audio: Buffer.from('faux MP3') })).status, 422);
   assert.equal((await appel(cheminAudio, { audio: fichier })).status, 200);
   assert.deepEqual(Buffer.from(await (await appel('/audio/test-annonce.mp3')).arrayBuffer()), fichier);
@@ -693,21 +762,21 @@ test('l’administration Cloudflare réserve les démos, les réglages, les salo
   assert.deepEqual(apres.audios.find(a => a.nom === 'test-annonce.mp3'), { nom: 'test-annonce.mp3', fourni: false, personnalise: true });
 
   const audioReglage = { evenement: 'distribution', fichier: 'test-annonce.mp3', volume: 73 };
-  assert.equal((await appel('/api/admin/son', { domaine: invite, donnees: audioReglage })).status, 403);
+  assert.equal((await appel('/api/admin/son', { joueur: true, donnees: audioReglage })).status, 404);
   assert.equal((await appel('/api/admin/son', { donnees: { ...audioReglage, fichier: 'inconnu.mp3' } })).status, 400);
   assert.equal((await appel('/api/admin/son', { donnees: audioReglage })).status, 200);
-  const reglage = await (await appel('/api/configuration', { domaine: invite })).json();
+  const reglage = await (await appel('/api/configuration', { joueur: true })).json();
   assert.deepEqual(reglage.son, { associations: { distribution: 'test-annonce.mp3' }, volume: 73 });
 
   const maj = '/api/admin/miseajour';
-  assert.equal((await appel(maj, { domaine: invite, donnees: { confirme: true } })).status, 403);
+  assert.equal((await appel(maj, { joueur: true, donnees: { confirme: true } })).status, 404);
   assert.equal((await appel(maj, { donnees: { confirme: false } })).status, 400);
   assert.equal((await appel(maj, { donnees: { confirme: true } })).status, 202);
   assert.equal((await appel(maj, { donnees: { confirme: true } })).status, 409);
 
   const templates = '/api/admin/compositions';
   const composition = { ...regles, nom: 'Partie du vendredi', maire: true, voteSecondes: 45, roleSecondes: 90 };
-  assert.equal((await appel(templates, { domaine: invite, donnees: composition })).status, 403);
+  assert.equal((await appel(templates, { joueur: true, donnees: composition })).status, 404);
   assert.equal((await appel(templates, { donnees: { ...composition, voteSecondes: 3 } })).status, 400);
   assert.equal((await appel(templates, { donnees: { ...composition, roleSecondes: 3 } })).status, 400);
   const creation = await (await appel(templates, { donnees: composition })).json();
@@ -718,20 +787,20 @@ test('l’administration Cloudflare réserve les démos, les réglages, les salo
   assert.equal(reglee.voteSecondes, 60);
   assert.equal(reglee.roleSecondes, 90);
   assert.equal(reglee.maire, true);
-  assert.equal((await (await appel('/api/configuration', { domaine: invite })).json()).compositions, undefined);
+  assert.equal((await (await appel('/api/configuration', { joueur: true })).json()).compositions, undefined);
 
   const sessionInvite = await inviteSalon.json();
-  const identites = (await (await appel('/api/configuration', { domaine: invite })).json()).prenoms;
+  const identites = (await (await appel('/api/configuration', { joueur: true })).json()).prenoms;
   assert.deepEqual(identites, ['Noë', 'Julien', 'Maël', 'Marine', 'Batiste', 'Mélissa', 'Gabi', 'Enzo', 'Clara']);
   const nomme = await (await appel('/api/salons', { donnees: { ...regles, prenom: 'Noë' } })).json();
-  const entrer = donnees => appel(`/api/salons/${nomme.code}/rejoindre`, { domaine: invite, donnees });
+  const entrer = donnees => appel(`/api/salons/${nomme.code}/rejoindre`, { joueur: true, donnees });
   assert.equal((await entrer({ prenom: 'Noë' })).status, 400);
   assert.equal((await entrer({ nom: 'Autre personne' })).status, 400);
   assert.equal((await entrer({ prenom: 'Maël'.normalize('NFD') })).status, 200);
-  const audioNomme = await appel('/audio/deces-julien.mp3', { domaine: invite });
+  const audioNomme = await appel('/audio/deces-julien.mp3', { joueur: true });
   assert.equal(audioNomme.status, 200);
   assert.equal(audioNomme.headers.get('content-type'), 'audio/mpeg');
-  const botInvite = { domaine: invite, token: sessionInvite.token, donnees: {} };
+  const botInvite = { joueur: true, token: sessionInvite.token, donnees: {} };
   assert.equal((await appel(room + 'ajouterbot', botInvite)).status, 403);
   const actionHote = (operation, donnees = {}) => appel(room + operation, { token: hoteSalon.token, donnees });
   const premierBot = (await (await actionHote('ajouterbot')).json()).joueurs.find(j => j.bot);
@@ -745,23 +814,22 @@ test('l’administration Cloudflare réserve les démos, les réglages, les salo
   assert.deepEqual(lancee.partie.progression, { reponses: 3, total: 5 });
   assert.equal((await actionHote('retirerbot', { joueur: lancee.joueurs.find(j => j.bot).id })).status, 409);
   const gestion = `/api/admin/salons/${hoteSalon.code}/`;
-  assert.equal((await appel(gestion + 'terminer', { domaine: invite, donnees: { confirme: true } })).status, 403);
+  assert.equal((await appel(gestion + 'terminer', { joueur: true, donnees: { confirme: true } })).status, 404);
   assert.equal((await appel(gestion + 'terminer', { donnees: {} })).status, 400);
   assert.equal((await appel(gestion + 'terminer', { donnees: { confirme: true } })).status, 200);
-  const fermee = await (await appel(room + 'etat', { domaine: invite, token: sessionInvite.token, donnees: {} })).json();
+  const fermee = await (await appel(room + 'etat', { joueur: true, token: sessionInvite.token, donnees: {} })).json();
   assert.equal(fermee.resume.statut, 'cloturee');
   assert.equal(fermee.partie, null);
-  assert.equal((await appel(room + 'rejoindre', { domaine: invite, donnees: { nom: 'Autre invité' } })).status, 410);
+  assert.equal((await appel(room + 'rejoindre', { joueur: true, donnees: { nom: 'Autre invité' } })).status, 410);
 
-  assert.equal((await appel('/api/demo', { domaine: invite, donnees: {} })).status, 403);
-  assert.equal((await appel('/api/demo', { jwt: '', donnees: {} })).status, 403);
+  assert.equal((await appel('/api/demo', { joueur: true, donnees: {} })).status, 404);
   const reponseDemo = await appel('/api/demo', { donnees: {} });
   assert.equal(reponseDemo.status, 201);
   const demo = await reponseDemo.json();
   const demoRacine = `/api/salons/${demo.code}/`;
   const demoAppel = (action, donnees = {}) => appel(demoRacine + action, { donnees, token: demo.token });
   const demoEtat = async () => (await demoAppel('etat')).json();
-  assert.equal((await appel(demoRacine + 'etat', { domaine: invite, donnees: {}, token: demo.token })).status, 404);
+  assert.equal((await appel(demoRacine + 'etat', { joueur: true, donnees: {}, token: demo.token })).status, 404);
   const decompte = await demoEtat();
   assert.equal(decompte.config.maire, true);
   assert.equal(decompte.partie.role, 'voyante');
@@ -823,7 +891,7 @@ test('l’administration Cloudflare réserve les démos, les réglages, les salo
   assert.equal(voteDemo.phase, 'vote');
   assert.ok(voteDemo.action.cibles.length > 1);
   assert.equal((await appel(gestion + 'supprimer', { donnees: { confirme: true } })).status, 200);
-  assert.equal((await appel(room + 'etat', { domaine: invite, token: sessionInvite.token, donnees: {} })).status, 404);
+  assert.equal((await appel(room + 'etat', { joueur: true, token: sessionInvite.token, donnees: {} })).status, 404);
   const supprimes = JSON.parse(await readFile(fichierEtat, 'utf8')).salons;
   assert.ok(!supprimes.some(salon => salon.code === hoteSalon.code));
 });
@@ -879,8 +947,10 @@ test('une partie reprend après redémarrage, avec les accès, un vote et les â
   t.after(async () => { await arreter(); await rm(dossier, { force: true, recursive: true }); });
   await demarrer();
 
+  let jetonHote;
   async function post(chemin, donnees, token, code = 200) {
-    const response = await fetch(adresse + '/api' + chemin, {
+    const espace = chemin.endsWith('/rejoindre') || (token && token !== jetonHote) ? '/jouer' : '';
+    const response = await fetch(adresse + espace + '/api' + chemin, {
       method: 'POST', headers: { 'Content-Type': 'application/json', ...(token && { Authorization: `Bearer ${token}` }) },
       body: JSON.stringify(donnees ?? {}),
     });
@@ -889,6 +959,7 @@ test('une partie reprend après redémarrage, avec les accès, un vote et les â
     return json;
   }
   const hote = await post('/salons', { nom: 'Alice', total: 5, voteSecondes: 45, composition: { villageois: 4, loups: 1 } }, null, 201);
+  jetonHote = hote.token;
   const racine = '/salons/' + hote.code + '/';
   const clients = [hote];
   const temporaire = join(dossier, 'donnees', 'etat.json.tmp');
@@ -941,7 +1012,9 @@ test('une partie reprend après redémarrage, avec les accès, un vote et les â
   assert.equal((await etat(hote)).partie.progression.reponses, 1);
   assert.equal((await etat(clients[1])).partie.aRepondu, true);
 
-  await post('/demo', {}, undefined, 403);
+  // La démo se lance seulement depuis l’espace hôte : elle n’existe pas sous /jouer.
+  const demo = await fetch(adresse + '/jouer/api/demo', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  assert.equal(demo.status, 404);
 
 });
 
@@ -1177,4 +1250,15 @@ test('une Sorcière sans potion est appelée pour la forme', () => {
   const fichiers = partie.annonces.map(a => a.fichier);
   const appel = fichiers.indexOf('sorciere');
   assert.deepEqual(fichiers.slice(appel, appel + 3), ['sorciere', 'fin-sorciere', 'le-village-se-reveille']);
+});
+
+test('JEUX_URL doit être en HTTPS, sinon le serveur refuse de démarrer avec un message clair', async () => {
+  for (const adresse of ['http://jeux.example.test', 'https://jeux.example.test/jouer']) {
+    const serveur = spawn(process.execPath, ['serveur.mjs'], { env: { ...process.env, PORT: '0', HOST: '127.0.0.1', JEUX_URL: adresse } });
+    let erreur = '';
+    serveur.stderr.on('data', morceau => { erreur += morceau; });
+    const [code] = await once(serveur, 'exit');
+    assert.equal(code, 1);
+    assert.match(erreur, /JEUX_URL doit être une adresse HTTPS/);
+  }
 });
