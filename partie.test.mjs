@@ -43,10 +43,10 @@ test('partie complète sur cinq sessions, avec reprise privée, départages et s
   t.after(() => serveur.kill());
   const [message] = await once(serveur.stdout, 'data');
   const origine = `http://127.0.0.1:${String(message).match(/port (\d+)/)[1]}`;
-  let jetonHote;
+  const jetonsHote = new Set();
   // Les joueurs passent par /jouer (ouvert à tous), l’hôte par le reste du site (derrière la passerelle).
   async function post(chemin, data = {}, token, statut = 200) {
-    const espace = chemin.endsWith('/rejoindre') || (token && token !== jetonHote) ? '/jouer' : '';
+    const espace = chemin.endsWith('/rejoindre') || (token && !jetonsHote.has(token)) ? '/jouer' : '';
     const response = await fetch(origine + espace + '/api/salons' + chemin, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...(token && { Authorization: `Bearer ${token}` }) },
@@ -60,7 +60,7 @@ test('partie complète sur cinq sessions, avec reprise privée, départages et s
     nom: 'Alice', total: 5, maire: true, discret: true,
     composition: { villageois: 1, loups: 1, voyante: 1, sorciere: 1, chasseur: 1 },
   }, undefined, 201);
-  jetonHote = hote.token;
+  jetonsHote.add(hote.token);
   const room = '/' + hote.code + '/';
   const clients = [hote];
   for (const nom of ['Bastien', 'Camille', 'Diane', 'Élie']) clients.push(await post(room + 'rejoindre', { nom }));
@@ -146,12 +146,18 @@ test('partie complète sur cinq sessions, avec reprise privée, départages et s
   assert.equal((await etat(hote)).partie.vivants.length, 5);
 
   const { secret } = await post(room + 'recuperer', { joueur: voyante.joueur });
+  // Une fois sur cinq, le tirage donne la Voyante à l’hôte : il reprend alors sa place depuis l’espace hôte.
+  if (voyante === hote) jetonsHote.add(secret);
   assert.deepEqual(await post(room + 'reprise', {}, secret), { statut: 'attente' });
   const demande = (await etat(hote)).demandes[0];
   await post(room + 'decision', { id: demande.id, accepte: true }, hote.token);
   await post(room + 'etat', {}, voyante.token, 401);
   const reprise = await post(room + 'reprise', {}, secret);
   voyante.token = reprise.token;
+  if (voyante === hote) {
+    jetonsHote.add(reprise.token);
+    await appelHote('narration', { active: true });
+  }
   assert.equal((await etat(voyante)).partie.historique[0].role, 'loups');
   assert.deepEqual((await etat(chasseur)).partie.historique, []);
 

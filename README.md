@@ -242,7 +242,7 @@ Chaque rôle tient dans un fichier de [public/loup-garou/roles](public/loup-garo
 npm run nouveau-role -- renard "Renard" --nuit --rang 25 --image "un renard roux au regard rusé"
 ```
 
-Le script crée le fichier du rôle, l’inscrit dans le registre, ajoute ses phrases au catalogue, prépare `tests/renard.test.mjs` et écrit le prompt d’illustration pour ChatGPT dans `outils/prompts/renard.txt`. Il reste à coder le pouvoir, compléter les phrases (`npm run catalogue`) et le test, puis pousser : l’action GitHub crée les voix. Pour l’image, `npm run image-role -- renard image.png` la recadre en carré dans `public/illustrations/roles/`.
+Le script crée le fichier du rôle, l’inscrit dans le registre, ajoute ses phrases au catalogue, prépare `tests/renard.test.mjs` et écrit le prompt d’illustration pour ChatGPT dans `outils/prompts/renard.txt`. Il reste à coder le pouvoir, compléter les phrases (`npm run catalogue`) et le test, puis pousser : l’action GitHub crée les voix. Pour l’image, `npm run image-role -- renard image.png` la recadre en carré dans `public/illustrations/roles/` et crée sa version légère `.webp`.
 
 ## Vérifier
 
