@@ -18,7 +18,7 @@ let rechargement = false;
 let versionVueLe = Date.now();
 
 const zones = { accueil: ['Accueil', 'home'], salons: ['Mes salons', 'users'], partie: ['Partie', 'moon'],
-  carte: ['Ma carte', 'layers'], journal: ['Journal', 'list'], admin: ['Administration', 'shield'], plus: ['Plus', 'dots'] };
+  carte: ['Ma carte', 'layers'], journal: ['Journal', 'list'], carnet: ['Carnet', 'bookmark'], admin: ['Administration', 'shield'], plus: ['Plus', 'dots'] };
 // Les rôles viennent de public/loup-garou/roles/ : un fichier par rôle, partagé avec le serveur.
 const roles = Object.fromEntries(listeRoles.map(role => [role.id, { ...role, camp: nomsCamps[role.camp] ?? role.camp }]));
 const rolesClassiques = listeRoles.filter(role => role.classique).map(role => role.id);
@@ -54,6 +54,8 @@ const hebergement = await fetch(`${racine}/api/configuration`, { signal: AbortSi
 const enInvite = espaceJoueurs;
 const enHote = !espaceJoueurs && hebergement.mode === 'hote';
 let compositionsPartagees = hebergement.compositions ?? [];
+// Outils de l’hôte, chargés chez lui seulement : la page des joueurs reste légère.
+const { equilibre } = enHote ? await import('./loup-garou/equilibre.mjs').catch(() => ({})) : {};
 // Une image ne change presque jamais : avec son empreinte, elle n’est téléchargée qu’une fois.
 const illustration = nom => `${racine}/illustrations/${nom}${hebergement.medias ? `?v=${hebergement.medias}` : ''}`;
 const cleReprise = code => `${prefixe}reprise-${code}`;
@@ -85,9 +87,11 @@ const entree = ((espaceJoueurs ? location.pathname.match(/^\/jouer\/([^/]+)\/?$/
 let code = codeValide.test(entree) ? entree : '';
 let token = code ? sauvegarde.lire(cleSession(code)) : null;
 let zone = token ? 'partie' : url.searchParams.get('vue') === 'salons' ? 'salons' : enHote && !code ? 'admin' : 'accueil';
+let donneesCarnet, erreurCarnet = '';
 let donneesAdmin, chargementAdmin = false, erreurAdmin = '';
 let reprise = code && !token ? sauvegarde.lire(cleReprise(code)) : null;
 let etat, erreur, minuterieAvis, minuterieMaire, envoi = false, synchronise = false, revision = 0;
+let attenteServeur = null;
 let revelee = false;
 let voteRetourne;
 let tiragePartie, minuterieTirage;
@@ -168,20 +172,25 @@ function enregistrer(session) {
   history.replaceState(null, '', adresseSalon(code));
 }
 
-async function api(action, data, identifiant = token, salle = code) {
+async function api(action, data, identifiant = token, salle = code, attente = null) {
   const base = action ? `${racine}/api/salons/${salle}/${action}` : '/api/salons';
   const options = data === undefined ? {} : {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...(identifiant && { Authorization: `Bearer ${identifiant}` }) },
     body: JSON.stringify(data),
   };
-  return requete(base, options);
+  return requete(base, options, attente);
 }
 
-async function requete(adresse, options) {
+// attente : un AbortController pour une question laissée ouverte jusqu’à la prochaine nouveauté.
+async function requete(adresse, options, attente = null) {
   let reponse;
-  try { reponse = await fetch(adresse, { ...options, signal: AbortSignal.timeout(options?.method === 'PUT' ? 30_000 : 8000) }); }
+  const limite = attente && setTimeout(() => attente.abort(), 18_000);
+  try {
+    reponse = await fetch(adresse, { ...options, signal: attente?.signal ?? AbortSignal.timeout(options?.method === 'PUT' ? 30_000 : 8000) });
+  }
   catch { throw new Error('Connexion interrompue. Réessaie dans un instant.'); }
+  finally { clearTimeout(limite); }
   versionVueLe = Date.now();
   verifierVersion(reponse.headers.get('X-Jeux-Version'));
   const resultat = await reponse.json().catch(() => null);
@@ -216,6 +225,7 @@ function stopperNarration() {
   lecteur.pause();
   lecture = false;
   file = [];
+  accorderAmbiance();
 }
 
 function annoncesSonores(partie, depuis) {
@@ -232,11 +242,123 @@ function declarerNarration(active) {
     });
 }
 
+// Écran allumé : le téléphone ne s’endort pas tant que la partie est en cours, puis reprend ses habitudes.
+let verrouEcran = null;
+let demandeVerrou = false;
+async function garderEcran() {
+  const voulu = () => !document.hidden && Boolean(etat?.partie) && (etat.partie.phase !== 'fin' || etat.partie.attendAnnonce);
+  if (!voulu()) {
+    verrouEcran?.release().catch(() => {});
+    verrouEcran = null;
+    return;
+  }
+  if (verrouEcran || demandeVerrou || !navigator.wakeLock) return;
+  demandeVerrou = true;
+  try {
+    const verrou = await navigator.wakeLock.request('screen');
+    verrouEcran = verrou;
+    // Le téléphone rend le verrou de lui-même quand la page passe à l’arrière-plan.
+    verrou.addEventListener('release', () => { if (verrouEcran === verrou) verrouEcran = null; });
+  } catch { /* Batterie faible ou navigateur trop ancien : l’écran s’éteint comme d’habitude. */ }
+  finally { demandeVerrou = false; }
+  if (!voulu()) garderEcran();
+}
+
+// Signal du vote : le jour seulement, pour la personne qui doit encore voter.
+const voteOuvert = p => Boolean(p?.action && !p.aRepondu && !p.pause && ['vote', 'election'].includes(p.phase));
+const cleVote = p => `${p.id} ${p.numero}`;
+let voteSignale = null, finSignalee = null;
+
+function signaler(motif) {
+  if (document.hidden) return;
+  // Un ordinateur répond « d’accord » sans vibrer, un iPhone ne sait pas faire : l’écran s’éclaire doucement à la place.
+  if (/Android/i.test(navigator.userAgent) && navigator.vibrate?.(motif)) return;
+  const voile = document.createElement('div');
+  voile.setAttribute('aria-hidden', 'true');
+  voile.style.cssText = 'position:fixed;inset:0;z-index:90;pointer-events:none;background:var(--accent);opacity:0';
+  document.body.append(voile);
+  voile.animate([{ opacity: 0 }, { opacity: 0.32 }, { opacity: 0 }],
+    { duration: 850, easing: 'ease-in-out', iterations: mouvementReduit.matches ? 1 : 2 }).finished.finally(() => voile.remove());
+}
+
+// Ambiance sonore : vent et grillons la nuit, brise et oiseaux le jour, sur le téléphone de l’hôte seulement.
+let ambiance = null;
+let chargementAmbiance = null;
+function accorderAmbiance() {
+  const p = etat?.partie;
+  const jouable = son && etat?.hote && p && !p.gagnant && !p.pause && !document.hidden &&
+    !['distribution', 'lancement', 'compteARebours', 'fin'].includes(p.phase);
+  const volume = configurationSon.ambiance ?? 40;
+  if (!ambiance) {
+    if (!jouable || !volume || !contexteAudio) return;
+    chargementAmbiance ??= import('./loup-garou/ambiance.mjs').then(({ creerAmbiance }) => {
+      ambiance = creerAmbiance(contexteAudio);
+      accorderAmbiance();
+    }).catch(() => { setTimeout(() => { chargementAmbiance = null; }, 30_000); });
+    return;
+  }
+  const parle = lecture || file.length > 0 || minuterieSon != null;
+  ambiance.regler(jouable ? jourPhases.has(p.phase) ? 'jour' : 'nuit' : null, volume, parle);
+}
+
+// Répéter : l’hôte fait redire la dernière annonce publique. Le chrono se met en pause, puis repart.
+function repetitionPossible(p) {
+  return Boolean(etat?.hote && son && p && !p.attendAnnonce && !p.pause && !lecture && annoncesSonores(p, p.annonceDepuis ?? 0).length);
+}
+
+async function repeter() {
+  const p = etat?.partie;
+  if (!repetitionPossible(p)) return;
+  const pistes = annoncesSonores(p, p.annonceDepuis ?? 0);
+  const enPause = p.phase !== 'fin';
+  if (enPause) actualiser(await api('pause', {}));
+  if (!son || etat?.partie?.id !== p.id) return;
+  const id = ++piste;
+  lecture = true;
+  const suivante = () => {
+    if (id !== piste || !lecture) return;
+    const prochaine = pistes.shift();
+    if (!prochaine) return finir();
+    const adresse = `${racine}/audio/${encodeURIComponent(configurationSon.associations[prochaine.fichier] ?? `${prochaine.fichier}.mp3`)}`;
+    reglerVolume(lecteur, configurationSon.volume);
+    accorderAmbiance();
+    lecteur.src = adresse;
+    lecteur.onplaying = null;
+    lecteur.onended = () => {
+      if (id !== piste) return;
+      reprendrePiste = null;
+      setTimeout(suivante, pistes.length ? 900 : 300);
+    };
+    // Un fichier illisible prévient deux fois (erreur et lecture refusée) : on ne saute qu’une piste.
+    let passee = false;
+    const sauter = () => { if (!passee) { passee = true; suivante(); } };
+    lecteur.onerror = sauter;
+    reprendrePiste = () => lecteur.play().catch(incident => { if (incident.name !== 'AbortError') sauter(); });
+    reprendrePiste();
+  };
+  const finir = () => {
+    lecture = false;
+    reprendrePiste = null;
+    if (enPause) repartir(p.id);
+    pisteSuivante();
+    accorderAmbiance();
+    afficher();
+  };
+  suivante();
+}
+
+// La pause de la répétition se lève seule, sauf si quelqu’un a déjà relancé la partie.
+function repartir(partieId, essais = 20) {
+  if (etat?.partie?.id !== partieId || etat.partie.pause !== 'manuelle') return;
+  if (envoi) { if (essais) setTimeout(() => repartir(partieId, essais - 1), 300); return; }
+  executer(null, async () => actualiser(await api('reprendre', {})));
+}
+
 function pisteSuivante() {
   if (!son || lecture || !file.length || minuterieSon || (etat?.partie?.pause && file[0] !== null)) return;
   const attente = prochainSon - performance.now();
   if (attente > 0) {
-    minuterieSon = setTimeout(() => { minuterieSon = null; pisteSuivante(); }, attente);
+    minuterieSon = setTimeout(() => { minuterieSon = null; pisteSuivante(); accorderAmbiance(); }, attente);
     return;
   }
   const id = ++piste;
@@ -245,6 +367,7 @@ function pisteSuivante() {
   const fichier = evenement ? configurationSon.associations[evenement] ?? `${evenement}.mp3` : null;
   lecture = true;
   reglerVolume(lecteur, configurationSon.volume);
+  accorderAmbiance();
   const adresse = fichier ? `${racine}/audio/${encodeURIComponent(fichier)}` : silence;
   let secondEssai = false;
   lecteur.src = adresse;
@@ -288,6 +411,7 @@ function pisteSuivante() {
     if (fichier && !echec) prochainSon = performance.now() + delaiEntreAnnonces;
     if (annonce) signalerAnnonce(false);
     pisteSuivante();
+    accorderAmbiance();
   }
 
   function signalerAnnonce(lecture) {
@@ -315,6 +439,10 @@ function actualiser(nouveau) {
   if (!etat && nouveau.hote && !son) declarerNarration(false);
   const precedente = etat?.partie;
   const partie = nouveau.partie;
+  if (voteOuvert(partie) && voteSignale !== cleVote(partie)) {
+    voteSignale = cleVote(partie);
+    signaler([180, 90, 180]);
+  }
   if (precedente?.id !== partie?.id) {
     revelee = false;
     voteRetourne = undefined;
@@ -363,6 +491,8 @@ function actualiser(nouveau) {
   }
   dernierSon = annonces.at(-1)?.id ?? 0;
   memoriser(nouveau.resume);
+  garderEcran();
+  accorderAmbiance();
   // Une carte en train de se retourner finit son mouvement avant que la page se redessine.
   if (retournement?.playState === 'running') retournement.finished.then(afficher, afficher);
   else afficher();
@@ -370,12 +500,18 @@ function actualiser(nouveau) {
 }
 
 async function synchroniser() {
-  if (envoi || synchronise || (!token && !reprise)) return;
+  if (envoi || synchronise || rechargement || (!token && !reprise)) return;
   synchronise = true;
   const version = revision;
+  const debut = performance.now();
+  // La question reste ouverte : le serveur répond dès que quelque chose change, ou au bout de neuf secondes.
+  const attente = token && etat?.signature ? attenteServeur = new AbortController() : null;
+  let suivante = false;
   try {
     if (token) {
-      const nouveau = await api('etat', etat?.signature ? { signature: etat.signature } : {});
+      const nouveau = await api('etat', attente ? { signature: etat.signature, attente: true } : {}, token, code, attente);
+      // Une réponse « rien de neuf » immédiate veut dire que le serveur ne garde pas la question : on attend la seconde suivante.
+      suivante = !nouveau.inchange || performance.now() - debut > 900;
       if (version === revision) {
         if (erreur) { erreur = null; afficherAvis(); }
         // Rien de neuf : l’écran reste tel quel, seule l’heure du serveur est reprise.
@@ -421,7 +557,19 @@ async function synchroniser() {
     }
     if (erreur !== incident.message) afficherAvis(incident.message);
     erreur = incident.message;
-  } finally { synchronise = false; }
+  } finally {
+    synchronise = false;
+    if (attenteServeur === attente) attenteServeur = null;
+    // Au plus quatre questions par seconde, même quand tout change en rafale.
+    if ((suivante || version !== revision) && !document.hidden) setTimeout(synchroniser, Math.max(0, 250 - (performance.now() - debut)));
+  }
+}
+
+// Coupe la question en cours, par exemple avant une action ou au réveil du téléphone.
+function interrompreAttente() {
+  if (!attenteServeur) return;
+  revision++;
+  attenteServeur.abort();
 }
 
 let actualiseLe = 0;
@@ -447,7 +595,8 @@ async function actualiserListe() {
 function navigationActuelle() {
   if (interfaceJoueur()) return ['partie', 'carte', 'plus'];
   const liens = etat ? etat.partie ? ['partie', 'carte', 'journal'] : ['partie', 'salons'] : ['accueil', 'salons'];
-  return [...liens, ...(enHote ? ['admin'] : []), 'plus'];
+  // En partie, la barre du téléphone est déjà pleine : le carnet s’ouvre depuis « Plus ».
+  return [...liens, ...(enHote ? etat?.partie ? ['admin'] : ['carnet', 'admin'] : []), 'plus'];
 }
 
 function rendreNavigation() {
@@ -597,6 +746,7 @@ function salon() {
       ${panneauJoueurs()}
       <section class="panneau panneau-composition"><h2 class="ttl">Composition</h2><div class="composition">${Object.entries(etat.config.composition)
         .filter(([, n]) => n).map(([id, n]) => `<span>${roles[id].nom} <b class="mono">×${n}</b></span>`).join('')}</div>
+      ${etat.hote ? jauge(etat.config.composition) : ''}
       <p class="soft">Maire ${etat.config.maire ? 'activé' : 'désactivé'} · Narration ${etat.config.discret ? 'discrète' : 'classique'}
         · Passer le vote : ${etat.config.passageVote === 'non' ? 'désactivé' : `${modesPassage[etat.config.passageVote].toLocaleLowerCase('fr')}, ${porteesPassage[etat.config.passagePortee].toLocaleLowerCase('fr')}`}</p></section>
     </div>`;
@@ -777,6 +927,9 @@ function carteDuVote(vote) {
   </section>`;
 }
 
+const titreVictoire = gagnant => ({ village: 'Le village l’emporte', loups: 'La meute l’emporte',
+  amoureux: 'Les amoureux l’emportent', egalite: 'Aucun camp ne survit' }[gagnant] ?? `${roles[gagnant]?.nom ?? 'Un camp'} l’emporte`);
+
 function vuePhase(p) {
   if (p.pause === 'son') {
     return `<section class="panneau phase phase-annonce">
@@ -804,13 +957,12 @@ function vuePhase(p) {
     </section>`;
   }
   if (p.phase === 'fin') {
-    const victoire = { village: 'Le village l’emporte', loups: 'La meute l’emporte',
-      amoureux: 'Les amoureux l’emportent', egalite: 'Aucun camp ne survit' }[p.gagnant] ??
-      `${roles[p.gagnant]?.nom ?? 'Un camp'} l’emporte`;
+    const victoire = titreVictoire(p.gagnant);
     const resultat = p.gagnant === 'amoureux' ? p.vivants.map(etiquette).map(echapper).join(' et ') : '';
     return afficheScene('scene-jour resultat', `<h2 class="ttl">${victoire}</h2>`,
       resultat || 'Les rôles de tous les joueurs sont révélés.',
-      etat.hote ? action(etat.demo ? 'Recommencer la démo' : 'Retour au salon', 'rotate', 'retour', 'pri') : '', `<span class="scene-etiquette">${icone('star', 16)}Partie terminée</span>`) + carteDuVote(p.revelationVote);
+      (etat.hote ? action(etat.demo ? 'Recommencer la démo' : 'Retour au salon', 'rotate', 'retour', 'pri') : '')
+        + (p.bilan ? action('Image de la partie', 'share', 'image-fin', 'sur-image') : ''), `<span class="scene-etiquette">${icone('star', 16)}Partie terminée</span>`) + carteDuVote(p.revelationVote);
   }
   const phase = phases[p.phase];
   if (!phase) return '<p class="notice" role="status">Synchronisation de la partie…</p>';
@@ -843,6 +995,15 @@ function vuePhase(p) {
       ${p.peutProlonger ? action('+30 s de débat', 'plus', 'prolonger', 'gh') : ''}
       ${p.peutPasser ? action('Passer les absents', 'chev', 'passer', 'gh') + aide('absents', 'Actions des absents', 'Après 15 secondes, tu peux passer les actions des personnes hors ligne. Après 45 secondes, tu peux aussi passer celles des personnes en ligne qui tardent. Les votes manquants comptent comme des abstentions.') : ''}
     </div>` : ''}</section>`;
+}
+
+// Jauge d’équilibre : à gauche facile pour les loups, à droite facile pour le village.
+function jauge(composition, id = 'equilibre') {
+  const avis = equilibre?.(composition);
+  if (!avis) return '';
+  return `<div class="progression"><div><span>Loups</span><strong>${avis.titre}</strong><span>Village</span></div>
+    <progress value="${avis.position}" max="100" aria-label="Équilibre de la composition : ${avis.titre}"></progress>
+    <p class="soft">${avis.conseil} ${aide(id, 'Équilibre', 'Une estimation d’après la force de chaque rôle, au milieu quand les deux camps ont leurs chances. L’expérience des joueurs compte aussi.')}</p></div>`;
 }
 
 function chronos(p) {
@@ -886,7 +1047,8 @@ function partie() {
     <div class="grille-partie"><div class="pile">
       ${contenu}
     </div><div class="pile">${p.attendAnnonce ? '' : panneauJoueurs(p)}
-      ${etat.hote && p.pause !== 'son' && (p.phase !== 'distribution' || zone !== 'partie') ? `<section class="panneau commandes-salon"><div><h2 class="ttl">Narration ${aide('narration', 'Narration', 'Les annonces sont diffusées sur le téléphone de l’hôte.')}</h2></div>${boutonSon()}</section>` : ''}
+      ${etat.hote && p.pause !== 'son' && (p.phase !== 'distribution' || zone !== 'partie') ? `<section class="panneau commandes-salon"><div><h2 class="ttl">Narration ${aide('narration', 'Narration', 'Les annonces sont diffusées sur le téléphone de l’hôte. « Répéter » redit la dernière annonce : le chrono attend pendant ce temps.')}</h2></div>
+        <div class="actions">${repetitionPossible(p) ? action('Répéter', 'refresh', 'repeter', 'gh') : ''}${boutonSon()}</div></section>` : ''}
     </div></div>`;
 }
 
@@ -925,6 +1087,81 @@ async function chargerAdmin() {
   }
 }
 
+// Carnet des soirées, pour l’hôte seulement.
+async function chargerCarnet() {
+  if (!enHote) return;
+  try {
+    const [module, contenu] = await Promise.all([import('./loup-garou/carnet.mjs'), requete('/api/admin/carnet')]);
+    donneesCarnet = { ...module, parties: contenu.parties };
+    erreurCarnet = '';
+  } catch (incident) { erreurCarnet = incident.message; }
+  if (zone === 'carnet') afficher();
+}
+
+const dateSoiree = new Intl.DateTimeFormat('fr', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+
+function pageCarnet() {
+  const titre = entetePage('Carnet', 'Les parties finies, visibles par toi seul.');
+  if (!donneesCarnet) return `${titre}<div class="panneau chargement"><p class="soft">${echapper(erreurCarnet || 'Ouverture du carnet…')}</p>
+    ${erreurCarnet ? action('Réessayer', 'refresh', 'carnet') : '<div></div><div></div>'}</div>`;
+  const { parties, statistiques, resumePersonne } = donneesCarnet;
+  if (!parties.length) return `${titre}<section class="panneau vide"><span class="embleme">${icone('bookmark', 24)}</span>
+    <h2 class="ttl">Aucune partie pour le moment</h2><p class="soft">Chaque partie jouée jusqu’au bout s’écrira ici toute seule. Les démos ne comptent pas.</p></section>`;
+  const personnes = statistiques(parties);
+  return `${titre}<div class="grille-partie"><div class="pile">
+    <section class="panneau"><div class="titre-bloc"><h2 class="ttl">Joueurs ${aide('carnet-joueurs', 'Joueurs du carnet',
+      'Classés par nombre de victoires. Un titre va à une seule personne à la fois. Effacer une personne retire son prénom de toutes les parties, récits compris.')}</h2>
+      <span class="compteur mono">${personnes.length}</span></div>
+      <ul class="joueurs">${personnes.map(p => `<li class="joueur"><span class="avatar">${echapper(initiales(p.nom))}</span>
+        <div><strong>${echapper(p.nom)}</strong><small class="muted">${echapper(resumePersonne(p))}</small>
+        ${p.titres.length ? `<small class="soft">${icone('star', 16)} ${p.titres.join(' · ')}</small>` : ''}</div>
+        ${action('<span class="sr">Effacer</span>', 'trash', 'effacer-personne', 'ico gh', `aria-label="Effacer ${echapper(p.nom)} du carnet" data-nom="${echapper(p.nom)}"`)}</li>`).join('')}</ul>
+    </section></div>
+    <section class="panneau"><div class="titre-bloc"><h2 class="ttl">Parties</h2><span class="compteur mono">${parties.length}</span></div>
+      <ol class="journal-liste">${parties.map(p => `<li>${icone(p.gagnant === 'loups' ? 'moon' : p.gagnant === 'amoureux' ? 'heart' : 'sun', 18)}<div>
+        <strong>${titreVictoire(p.gagnant)}</strong><small class="muted">${dateSoiree.format(p.date)} · ${p.joueurs.length} joueurs</small>
+        ${action('Voir la partie', 'eye', 'partie-carnet', 'gh', `data-id="${p.id}"`)}</div></li>`).join('')}</ol></section></div>`;
+}
+
+function fichePartie(p) {
+  const nuits = `${p.jours} nuit${p.jours > 1 ? 's' : ''}`;
+  return `<div class="pile"><p class="soft">${dateSoiree.format(p.date)} · ${nuits} · ${Math.max(1, Math.round(p.duree / 60))} min</p>
+    <section><h3 class="ttl">Joueurs</h3><ul class="journal-liste">${p.joueurs.map(j => `<li>${icone(j.gagne ? 'star' : j.vivant ? 'dot' : 'x', 18)}
+      <div><strong>${echapper(j.nom)}</strong><small class="muted">${[roles[j.role]?.nom ?? j.role, j.maire ? 'maire' : '', j.amoureux ? 'amoureux' : '',
+        j.gagne ? 'gagne' : '', j.vivant ? '' : 'mort'].filter(Boolean).map(echapper).join(' · ')}</small></div></li>`).join('')}</ul></section>
+    <section><h3 class="ttl">Récit</h3>${p.chronique?.length ? `<ol class="journal-liste">${p.chronique.map(e => `<li>${icone('list', 18)}
+      <div><span>${echapper(e.texte)}</span><small class="muted">${echapper(e.moment)}</small></div></li>`).join('')}</ol>`
+      : '<p class="soft">Le récit de cette ancienne partie n’est plus gardé.</p>'}</section></div>`;
+}
+
+// Image de fin : préparée sur le téléphone, puis enregistrée ou envoyée par la personne.
+let imageFin = null;
+async function preparerImageFin() {
+  const p = etat?.partie;
+  if (!p?.bilan) return;
+  const { dessinerImageFin } = await import('./loup-garou/image-fin.mjs');
+  const gagnants = new Set(p.gagnants ?? []);
+  const blob = await dessinerImageFin({
+    titre: titreVictoire(p.gagnant),
+    sousTitre: p.gagnant === 'amoureux' ? p.vivants.map(etiquette).join(' et ') : '',
+    pied: `${dateSoiree.format(Date.now())} · ${etat.joueurs.length} joueurs · ${p.jour} nuit${p.jour > 1 ? 's' : ''}`,
+    fond: ['village', 'amoureux'].includes(p.gagnant) ? 'jour' : 'nuit',
+    joueurs: etat.joueurs.map(({ id, nom }) => ({ nom, role: roles[p.bilan[id]]?.nom ?? '', vivant: p.vivants.includes(id), gagne: gagnants.has(id) })),
+    illustration: illustration('cartes-et-ambiances.png'),
+    accent: getComputedStyle(document.documentElement).getPropertyValue('--acc-d').trim() || '#a99bff',
+  });
+  if (imageFin) URL.revokeObjectURL(imageFin.adresse);
+  const fichier = new File([blob], `loup-garou-${new Date().toLocaleDateString('sv')}.png`, { type: 'image/png' });
+  imageFin = { fichier, adresse: URL.createObjectURL(fichier) };
+  ouvrirFeuille('image-fin', imageFin);
+}
+
+async function envoyerImageFin() {
+  if (!imageFin) return;
+  try { await navigator.share({ files: [imageFin.fichier], title: 'Loup-Garou' }); }
+  catch (incident) { if (incident.name !== 'AbortError') throw new Error('L’envoi n’a pas marché. Enregistre l’image à la place.'); }
+}
+
 function formulaireSon(audios, annonces, sonAdmin) {
   const evenement = annonces[0];
   return `<form data-form="son" class="options">
@@ -936,6 +1173,9 @@ function formulaireSon(audios, annonces, sonAdmin) {
       ${audios.map(({ nom }) => `<option value="${echapper(nom)}" ${sonAdmin.associations[evenement] === nom ? 'selected' : ''}>${echapper(nom)}</option>`).join('')}</select></label>
     <label class="champ-jeu">Volume <span class="mono" data-volume>${sonAdmin.volume} %</span>
       <input type="range" name="volume" min="0" max="100" value="${sonAdmin.volume}"></label>
+    <label class="champ-jeu"><span>Ambiance ${aide('ambiance', 'Ambiance sonore',
+      'Vent et grillons la nuit, brise et oiseaux le jour, sur ton téléphone pendant la partie. Elle baisse quand le narrateur parle. À 0, elle est coupée.')}</span> <span class="mono" data-volume-ambiance>${sonAdmin.ambiance} %</span>
+      <input type="range" name="ambiance" min="0" max="100" value="${sonAdmin.ambiance}"></label>
     <audio controls preload="none" data-lecteur-son hidden></audio>
     <div class="actions">${action('Écouter', 'play', 'essayer-son', 'gh')}
       <button class="btn pri" data-envoi>${icone('check', 18)}Enregistrer le son</button></div>
@@ -954,7 +1194,7 @@ function panneauAdmin() {
       .map(([id, texte, nom]) => `<button type="button" class="btn gh" data-action="section-admin" data-section="${id}">${icone(nom, 16)}${texte}</button>`).join('')}
     </nav><div class="grille-partie panneau-admin"><div class="pile">
     <section class="panneau" id="admin-salons" tabindex="-1">
-      <div class="titre-bloc"><h2 class="ttl">Tous les salons ${aide('tous-salons', 'Tous les salons', 'Terminer ferme le salon et le garde dans ce tableau. Supprimer le retire définitivement. Les cartes et les votes restent privés.')}</h2>${action('Actualiser', 'refresh', 'actualiser-admin', 'gh')}</div>
+      <div class="titre-bloc"><h2 class="ttl">Tous les salons ${aide('tous-salons', 'Tous les salons', 'Terminer ferme le salon et le garde dans ce tableau. Supprimer le retire définitivement. Un salon terminé s’efface tout seul après trente jours sans visite ; le résultat des parties reste dans le carnet. Les cartes et les votes restent privés.')}</h2>${action('Actualiser', 'refresh', 'actualiser-admin', 'gh')}</div>
       ${salons.length ? `<ul class="liste-admin-salons">${salons.map(salon => {
         const [label, ic] = statuts[salon.statut];
         return `<li><div class="titre-bloc"><div><strong class="mono">${salon.code}</strong><small class="muted">${echapper(salon.hote)}
@@ -1028,6 +1268,10 @@ function actualiserCompteur() {
   if (sortie && temps?.echeance) {
     const restant = Math.max(0, Math.ceil((temps.echeance - (temps.pauseDepuis ?? maintenant)) / 1000));
     sortie.textContent = formaterChrono(restant);
+    if (restant > 0 && restant <= 10 && voteOuvert(partie) && finSignalee !== cleVote(partie)) {
+      finSignalee = cleVote(partie);
+      signaler([90, 60, 90, 60, 90]);
+    }
   }
   const total = app.querySelector('[data-temps-total]');
   const chrono = partie.chronoPartie;
@@ -1066,6 +1310,7 @@ function afficher() {
   rendreNavigation();
   let html;
   if (zone === 'admin') html = panneauAdmin();
+  else if (zone === 'carnet') html = pageCarnet();
   else if (zone === 'salons') html = mesSalons();
   else if (etat && zone === 'partie' && !etat.partie) html = salon();
   else if (etat?.partie && ['partie', 'carte', 'journal'].includes(zone)) html = partie();
@@ -1131,6 +1376,7 @@ const formCreation = (modification = false) => `<form data-form="creer" ${modifi
         .map(n => `<option value="${n}" ${n === 6 ? 'selected' : ''}>${n} joueurs</option>`).join('')}</select></label>
     </div>
     <label class="champ-jeu">Composition rapide<select name="preset">${optionsComposition()}</select></label>
+    <div data-jauge></div>
     <div class="ligne-option creation-maire"><span class="creation-picto">${icone('star', 17)}</span>
       <label class="case"><input type="checkbox" name="maire" checked>Élection du maire</label>
       ${aide('creation-maire', 'Élection du maire', 'Le village élit son maire au réveil de la première nuit, avant le débat. Sa voix compte double lors des votes d’élimination et il tranche les égalités.')}</div>
@@ -1346,6 +1592,9 @@ function configurer(form, evenement) {
   const parcours = ordreActif(ordre.value, id => id === 'loups' || champs[id].checked)
     .map((id, index) => `<li><span class="mono" aria-hidden="true">${index + 1}</span>${roles[id].nom}</li>`).join('');
   if (apercu.innerHTML !== parcours) apercu.innerHTML = parcours;
+  const zoneJauge = form.querySelector('[data-jauge]');
+  const nouvelleJauge = jauge({ ...Object.fromEntries(rolesOptionnels.map(id => [id, Number(champs[id].checked)])), loups: nombreLoups, villageois }, 'creation-equilibre');
+  if (zoneJauge.dataset.rendu !== nouvelleJauge) { zoneJauge.innerHTML = nouvelleJauge; zoneJauge.dataset.rendu = nouvelleJauge; }
   const projection = form.querySelector('#projection');
   projection.classList.toggle('dan', villageois < 0);
   projection.textContent = villageois >= 0
@@ -1361,7 +1610,7 @@ function recherche() {
     ...(!etat && !enHote ? [['Rejoindre une partie', 'arrow', 'data-action="rejoindre"']] : []),
     ...(etat ? [['Salon ou partie', 'moon', 'data-nav="partie"'], ['Invitation', 'share', 'data-action="invitation"']] : []),
     ...(etat?.partie ? [['Ma carte', 'layers', 'data-nav="carte"'], ['Journal', 'list', 'data-nav="journal"']] : []),
-    ...(enHote ? [['Administration', 'shield', 'data-nav="admin"'], ['Réglages et écran d’accueil', 'gear', 'data-action="installer"']] : []),
+    ...(enHote ? [['Carnet', 'bookmark', 'data-nav="carnet"'], ['Administration', 'shield', 'data-nav="admin"'], ['Réglages et écran d’accueil', 'gear', 'data-action="installer"']] : []),
     ['Apparence', 'palette', 'data-action="apparence"'], ['Comment jouer', 'help', 'data-action="regles"'],
     ...Object.entries(roles).map(([id, role]) => [role.nom, 'layers', `data-action="role" data-role="${id}"`]),
   ];
@@ -1453,6 +1702,14 @@ function contenuFeuille(type, contexte) {
           `<option value="${valeur}" ${theme === valeur ? 'selected' : ''}>${titre}</option>`).join('')}</select></label>
       <div><p>Couleur d’accent</p><div class="selection-accents">${Object.entries(accents).map(([id, libelle]) =>
         `<button class="past" data-action="accent" data-v="${id}" aria-pressed="${id === accent}"><i></i>${libelle}</button>`).join('')}</div></div></div>`];
+    case 'partie-carnet': return [titreVictoire(contexte.gagnant), fichePartie(contexte)];
+    case 'effacer-personne': return ['Effacer du carnet', `<form data-form="effacer-personne" data-nom="${echapper(contexte)}">
+      <p>Le prénom ${echapper(contexte)} disparaît de toutes les parties du carnet, récits compris. Les parties restent pour les autres. Cette action est définitive.</p>
+      <button class="btn pri" data-envoi>${icone('trash', 18)}Effacer ${echapper(contexte)}</button></form>`];
+    case 'image-fin': return ['Image de la partie', `<div class="pile">
+      <div class="actions">${navigator.canShare?.({ files: [contexte.fichier] }) ? action('Envoyer', 'share', 'envoyer-image', 'pri') : ''}
+      <a class="btn" href="${contexte.adresse}" download="${contexte.fichier.name}">${icone('download', 18)}Enregistrer</a></div>
+      <img src="${contexte.adresse}" alt="Résultat de la partie : camp gagnant, prénoms et rôles" width="1080" height="1350" style="width:100%;height:auto;border-radius:12px"></div>`];
     case 'confirmer-maj': return ['Mettre à jour le jeu', `<form data-form="miseajour">
       <p>Le jeu sera indisponible pendant le redémarrage. Les parties sauvegardées seront reprises à la reconnexion.</p>
       <label class="case"><input type="checkbox" name="confirme" required>Je confirme la mise à jour et le redémarrage.</label>
@@ -1477,7 +1734,7 @@ function contenuFeuille(type, contexte) {
       return ['Plus', `<div class="q-tuiles plus-t menu-plus-tuiles">
         ${tuile('Mes salons', 'users', 'liste')}${tuile('Apparence', 'palette', 'apparence')}
         ${tuile('Comment jouer', 'help', 'regles')}${tuile('Rechercher', 'search', 'rechercher')}</div>
-        ${enHote ? `<div class="menu-plus">${action('Réglages et écran d’accueil', 'gear', 'installer')}
+        ${enHote ? `<div class="menu-plus">${action('Carnet des soirées', 'bookmark', 'carnet')}${action('Réglages et écran d’accueil', 'gear', 'installer')}
         <a class="btn gh" href="${echapper(lienDeconnexion)}">${icone('logout', 18)}Se déconnecter</a></div>` : ''}
         ${etat && etat.resume.statut !== 'cloturee' ? `<div class="menu-plus">${!etat.demo ? action('Inviter ou récupérer une place', 'share', 'invitation') : ''}
         ${etat.hote && !etat.demo && etat.joueurs.some(j => !j.bot && j.id !== etat.hoteId) ? action('Choisir un co-hôte', 'users', 'cohote') : ''}
@@ -1559,6 +1816,7 @@ async function executer(element, operation) {
   if (envoi) return;
   envoi = true;
   revision++;
+  interrompreAttente();
   element?.setAttribute('aria-busy', 'true');
   if (element) element.disabled = true;
   afficherAvis();
@@ -1566,6 +1824,7 @@ async function executer(element, operation) {
   catch (incident) { afficherAvis(incident.message, 7000); }
   finally {
     envoi = false;
+    setTimeout(synchroniser);
     element?.removeAttribute('aria-busy');
     if (element) element.disabled = false;
   }
@@ -1580,6 +1839,7 @@ function naviguer(destination) {
   window.scrollTo(0, 0);
   if (destination === 'salons' || destination === 'accueil') actualiserListe();
   if (destination === 'admin') chargerAdmin();
+  if (destination === 'carnet') chargerCarnet();
 }
 
 async function sortir() {
@@ -1595,6 +1855,8 @@ async function sortir() {
   reprise = null;
   revelee = false;
   son = false;
+  garderEcran();
+  accorderAmbiance();
   if (feuille.open) {
     feuille.close();
     document.body.classList.remove('avec-feuille');
@@ -1663,6 +1925,10 @@ document.addEventListener('input', event => {
     configurer(event.target.form, event.target.name);
     return;
   }
+  if (event.target.name === 'ambiance' && event.target.form?.dataset.form === 'son') {
+    event.target.form.querySelector('[data-volume-ambiance]').textContent = `${event.target.value} %`;
+    return;
+  }
   if (event.target.name !== 'volume' || event.target.form?.dataset.form !== 'son') return;
   event.target.form.querySelector('[data-volume]').textContent = `${event.target.value} %`;
   const apercu = event.target.form.querySelector('[data-lecteur-son]');
@@ -1709,9 +1975,10 @@ document.addEventListener('submit', event => {
     if (actionForm === 'son') {
       const reglage = await requete('/api/admin/son', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ evenement: data.get('evenement'), fichier: data.get('mp3'), volume: Number(data.get('volume')) }),
+        body: JSON.stringify({ evenement: data.get('evenement'), fichier: data.get('mp3'), volume: Number(data.get('volume')), ambiance: Number(data.get('ambiance')) }),
       });
       configurationSon = donneesAdmin.son = reglage;
+      accorderAmbiance();
       afficherAvis('Réglage audio enregistré.', 4000);
       return;
     }
@@ -1734,6 +2001,17 @@ document.addEventListener('submit', event => {
       form.elements.nomAudio.disabled = true;
       await chargerAdmin();
       afficherAvis(`${nom} enregistré.`, 5000);
+      return;
+    }
+    if (actionForm === 'effacer-personne') {
+      const { nom } = form.dataset;
+      const contenu = await requete('/api/admin/carnet/effacer', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ nom, confirme: true }),
+      });
+      donneesCarnet = { ...donneesCarnet, parties: contenu.parties };
+      fermerFeuille();
+      afficher();
+      afficherAvis(`${nom} est effacé du carnet.`, 5000);
       return;
     }
     if (actionForm === 'miseajour') {
@@ -1832,6 +2110,8 @@ document.addEventListener('click', event => {
     section?.scrollIntoView({ block: 'start', behavior: mouvementReduit.matches ? 'instant' : 'smooth' });
     return;
   }
+  if (id === 'carnet') return naviguer('carnet');
+  if (id === 'effacer-personne') return ouvrirFeuille('effacer-personne', cible.dataset.nom);
   if (id === 'confirmer-maj') return ouvrirFeuille('confirmer-maj');
   if (id === 'creer' && enInvite) return;
   if (id === 'rejoindre' && enHote) {
@@ -1949,6 +2229,10 @@ document.addEventListener('click', event => {
       actualiser(await api(id, {}));
       return;
     }
+    if (id === 'repeter') return repeter();
+    if (id === 'image-fin') return preparerImageFin();
+    if (id === 'envoyer-image') return envoyerImageFin();
+    if (id === 'partie-carnet') return ouvrirFeuille('partie-carnet', await requete(`/api/admin/carnet/${cible.dataset.id}`));
     if (id === 'sortir') return sortir();
     if (id === 'copier') return copier(cible.dataset.url);
     if (id === 'reprise') {
@@ -2009,10 +2293,7 @@ afficher();
 synchroniser();
 actualiserListe();
 if (zone === 'admin') chargerAdmin();
-setInterval(() => {
-  actualiserCompteur();
-  if (!document.hidden && etat?.partie?.attendAnnonce) synchroniser();
-}, 250);
+setInterval(actualiserCompteur, 250);
 setInterval(() => {
   if (document.hidden) return;
   synchroniser();
@@ -2022,8 +2303,12 @@ setInterval(() => {
   if (Date.now() - versionVueLe > 20_000) requete(`${racine}/api/configuration`).catch(() => {});
 }, 1000);
 document.addEventListener('visibilitychange', () => {
+  garderEcran();
+  accorderAmbiance();
   if (!document.hidden) {
-    synchroniser();
+    // Pendant la veille, la question ouverte a pu mourir sans prévenir : on en pose une neuve.
+    if (attenteServeur) interrompreAttente();
+    else synchroniser();
     if (['accueil', 'salons'].includes(zone)) actualiserListe();
   }
 });

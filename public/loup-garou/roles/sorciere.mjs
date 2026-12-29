@@ -3,6 +3,7 @@ export default {
   id: 'sorciere',
   nom: 'Sorcière',
   camp: 'village',
+  equilibre: 4,
   classique: true,
   pouvoir: 'Tu as une potion de soin et une de poison. Chacune ne s’utilise qu’une fois.',
   art: { image: 'sorciere-et-chasseur.png', taille: '200% 100%', position: 'left top' },

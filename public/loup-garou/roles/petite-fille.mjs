@@ -4,6 +4,7 @@ export default {
   id: 'petite-fille',
   nom: 'Petite Fille',
   camp: 'village',
+  equilibre: 2,
   pouvoir: 'Pendant la nuit, tu as le droit d’entrouvrir les yeux pour espionner, surtout quand le narrateur appelle les Loups-Garous. Mais si un loup te surprend, tu deviens sa cible idéale.',
   explication: [
     'Le narrateur ne t’appelle jamais et ton téléphone ne te demande rien : personne ne sait qui tu es.',

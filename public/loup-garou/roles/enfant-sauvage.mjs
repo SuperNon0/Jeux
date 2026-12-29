@@ -5,6 +5,7 @@ export default {
   id: 'enfant-sauvage',
   nom: 'Enfant sauvage',
   camp: 'village',
+  equilibre: -1,
   pouvoir: 'La première nuit, choisis un modèle parmi les autres joueurs. Tant qu’il vit, tu joues avec le village. S’il meurt, tu deviens Loup-Garou en secret.',
   explication: [
     'Première nuit : le narrateur t’appelle et tu choisis ton modèle sur ton téléphone. Tu ne peux pas te choisir toi-même. Ensuite, tu n’es plus appelé la nuit.',

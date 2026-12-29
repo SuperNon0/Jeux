@@ -60,6 +60,7 @@ export default {
   id: '${id}',
   nom: '${nom}',
   camp: '${camp}',
+  equilibre: ${camp === 'loups' ? -6 : 2}, // Poids pour la jauge d’équilibre : + aide le village, - aide les loups (villageois 1, Voyante 7, loup -6).
   pouvoir: 'À compléter : texte affiché sur la carte.',
   art: { image: 'roles/${id}.png' },
 ${lignesNuit}

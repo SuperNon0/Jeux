@@ -8,6 +8,7 @@ export default {
   id: 'ivrogne',
   nom: 'Ivrogne',
   camp: 'village',
+  equilibre: 2,
   pouvoir: 'Chaque nuit, tu peux dormir chez quelqu’un et découvrir son rôle. Ta maison vide te protège de l’attaque des loups. Tu meurs si tu dors chez un Loup-Garou ou si la meute dévore ton hôte.',
   explication: [
     'Chaque nuit, avant les loups, le narrateur t’appelle et tu choisis chez qui tu vas boire un dernier verre. Tu peux aussi rester chez toi.',
