@@ -11,6 +11,8 @@ const versionChargee = document.querySelector('meta[name="jeux-version"]')?.cont
 // Une seule adresse : la page des joueurs vit sous /jouer (ouverte à tous), tout le reste est l’espace de l’hôte.
 const espaceJoueurs = location.pathname === '/jouer' || location.pathname.startsWith('/jouer/');
 const racine = espaceJoueurs ? '/jouer' : '';
+// Empreinte du site, reprise de l’adresse de ce fichier : le navigateur garde longtemps ce qui la porte.
+const empreinte = new URL(import.meta.url).search;
 const adresseSalon = salle => espaceJoueurs ? `/jouer/${salle}` : `/?salon=${salle}`;
 let rechargement = false;
 let versionVueLe = Date.now();
@@ -52,6 +54,8 @@ const hebergement = await fetch(`${racine}/api/configuration`, { signal: AbortSi
 const enInvite = espaceJoueurs;
 const enHote = !espaceJoueurs && hebergement.mode === 'hote';
 let compositionsPartagees = hebergement.compositions ?? [];
+// Une image ne change presque jamais : avec son empreinte, elle n’est téléchargée qu’une fois.
+const illustration = nom => `${racine}/illustrations/${nom}${hebergement.medias ? `?v=${hebergement.medias}` : ''}`;
 const cleReprise = code => `${prefixe}reprise-${code}`;
 const lecteur = new Audio();
 // Deux échantillons silencieux amorcent le lecteur pendant le geste de l’hôte.
@@ -63,6 +67,7 @@ const sauvegarde = {
   oublier(cle) { try { localStorage.removeItem(cle); } catch {} },
 };
 
+let connusEcrits = '';
 let favoris;
 try { favoris = JSON.parse(sauvegarde.lire(cleFavoris)) ?? []; } catch { favoris = []; }
 if (!Array.isArray(favoris)) favoris = [];
@@ -103,13 +108,13 @@ let accent = sauvegarde.lire('jeux-accent');
 if (!Object.hasOwn(accents, accent)) accent = 'lavande';
 
 const echapper = valeur => String(valeur ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-const icone = (nom, taille = 20) => `<svg class="i s${taille}" aria-hidden="true"><use href="${racine}/icones.svg#i-${nom}"></use></svg>`;
+const icone = (nom, taille = 20) => `<svg class="i s${taille}" aria-hidden="true"><use href="${racine}/icones.svg${empreinte}#i-${nom}"></use></svg>`;
 const marque = `<a class="brand" href="${racine || '/'}" data-action="accueil"><span class="embleme">${icone('moon', 22)}</span><span class="wm">Jeux</span></a>`;
-const medaille = `<img class="medaille" src="${racine}/illustrations/medaillon-maire.png" alt="Maire">`;
+const medaille = `<img class="medaille" src="${illustration('medaillon-maire.png')}" alt="Maire">`;
 const art = nom => {
   const image = roles[nom]?.art;
   // Le dos de carte reste dessous tant que l’illustration d’un nouveau rôle n’est pas encore importée.
-  const style = image ? ` style="background-image: url('${racine}/illustrations/${image.image}'), url('${racine}/illustrations/cartes-et-ambiances.png'); background-size: ${image.taille ?? 'cover'}, 300% auto; background-position: ${image.position ?? 'center'}, left bottom"` : '';
+  const style = image ? ` style="background-image: url('${illustration(image.image)}'), url('${illustration('cartes-et-ambiances.png')}'); background-size: ${image.taille ?? 'cover'}, 300% auto; background-position: ${image.position ?? 'center'}, left bottom"` : '';
   return `<span class="art art-${nom}"${style} aria-hidden="true"></span>`;
 };
 const choixPrenom = `<div class="champ-jeu"><label for="prenom-salon">Ton prénom</label><select id="prenom-salon" name="prenom" required>
@@ -150,7 +155,8 @@ function afficherAvis(message, duree = 0) {
 
 function memoriser(resume) {
   connus[resume.code] = { ...connus[resume.code], ...resume };
-  sauvegarde.ecrire(cleSalons, JSON.stringify(connus));
+  const contenu = JSON.stringify(connus);
+  if (contenu !== connusEcrits) sauvegarde.ecrire(cleSalons, connusEcrits = contenu);
 }
 
 function enregistrer(session) {
@@ -239,12 +245,23 @@ function pisteSuivante() {
   const fichier = evenement ? configurationSon.associations[evenement] ?? `${evenement}.mp3` : null;
   lecture = true;
   reglerVolume(lecteur, configurationSon.volume);
-  lecteur.src = fichier ? `${racine}/audio/${encodeURIComponent(fichier)}` : silence;
+  const adresse = fichier ? `${racine}/audio/${encodeURIComponent(fichier)}` : silence;
+  let secondEssai = false;
+  lecteur.src = adresse;
   lecteur.onplaying = () => {
     if (id === piste && lecture && annonce) signalerAnnonce(true);
   };
   lecteur.onended = () => terminer();
-  lecteur.onerror = () => terminer(true);
+  lecteur.onerror = () => {
+    // Une coupure de Wi-Fi d’un instant ne doit pas couper le narrateur : on retente la même annonce une fois.
+    if (id !== piste || !lecture || !fichier || secondEssai) return terminer(true);
+    secondEssai = true;
+    setTimeout(() => {
+      if (id !== piste || !lecture) return;
+      lecteur.src = adresse;
+      if (!etat?.partie?.pause) reprendrePiste?.();
+    }, 1200);
+  };
   reprendrePiste = () => lecteur.play().catch(erreurLecture => {
     if (id !== piste || !lecture || (etat?.partie?.pause && erreurLecture.name === 'AbortError')) return;
     if (erreurLecture.name === 'NotAllowedError') {
@@ -253,7 +270,7 @@ function pisteSuivante() {
       declarerNarration(false);
       afficherAvis('Le navigateur bloque le son. Appuie sur « Activer le son » pour réessayer.');
       afficher();
-    } else terminer(true);
+    } else if (!lecteur.error) terminer(true);
   });
   reprendrePiste();
 
@@ -346,7 +363,9 @@ function actualiser(nouveau) {
   }
   dernierSon = annonces.at(-1)?.id ?? 0;
   memoriser(nouveau.resume);
-  afficher();
+  // Une carte en train de se retourner finit son mouvement avant que la page se redessine.
+  if (retournement?.playState === 'running') retournement.finished.then(afficher, afficher);
+  else afficher();
   if (revelation) ouvrirFeuille('revelation', revelation);
 }
 
@@ -356,10 +375,12 @@ async function synchroniser() {
   const version = revision;
   try {
     if (token) {
-      const nouveau = await api('etat', {});
+      const nouveau = await api('etat', etat?.signature ? { signature: etat.signature } : {});
       if (version === revision) {
         if (erreur) { erreur = null; afficherAvis(); }
-        actualiser(nouveau);
+        // Rien de neuf : l’écran reste tel quel, seule l’heure du serveur est reprise.
+        if (nouveau.inchange) decalageHorloge = nouveau.horloge - Date.now();
+        else actualiser(nouveau);
       }
     } else if (reprise) {
       const resultat = await api('reprise', {}, reprise);
@@ -406,7 +427,8 @@ async function synchroniser() {
 let actualiseLe = 0;
 async function actualiserListe() {
   actualiseLe = Date.now();
-  const demandes = Object.keys(connus).filter(salle => codeValide.test(salle)).map(async salle => {
+  // Un salon supprimé ou clôturé ne revient jamais : inutile de le redemander toutes les dix secondes.
+  const demandes = Object.keys(connus).filter(salle => codeValide.test(salle) && !['expire', 'cloturee'].includes(connus[salle]?.statut)).map(async salle => {
     const acces = sauvegarde.lire(cleSession(salle));
     if (!acces) return;
     try { memoriser(await api('apercu', {}, acces, salle)); }
@@ -744,7 +766,7 @@ function carteDuVote(vote) {
   if (!vote || !roles[vote.role]) return '';
   const nom = echapper(vote.nom);
   const retournee = voteRetourne === vote.numero;
-  return `<section class="carte-vote">
+  return `<section class="carte-vote" data-sujet="vote-${vote.numero}">
     <h3 class="ttl">Carte de ${nom}</h3>
     <button type="button" class="carte ${retournee ? 'revelee' : ''}" data-action="retourner-vote" aria-pressed="${retournee}"
       aria-label="${retournee ? 'Masquer' : 'Retourner'} la carte de ${nom}">
@@ -1015,6 +1037,31 @@ function actualiserCompteur() {
   }
 }
 
+const cleDetails = details => details.id || details.querySelector('summary')?.textContent.trim();
+let retournement = null;
+
+// Une animation déjà commencée (carte qui flotte, carte du vote qui arrive) continue où elle en était
+// quand la page se redessine toute seule, au lieu de repartir du début.
+function releverMouvements() {
+  const releves = new Map();
+  for (const { animationName, effect, currentTime } of app.getAnimations?.({ subtree: true }) ?? []) {
+    if (!animationName) continue;
+    if (!releves.has(animationName)) releves.set(animationName, []);
+    releves.get(animationName).push({ sujet: sujetAnime(effect.target), currentTime });
+  }
+  return releves;
+}
+const sujetAnime = element => element.closest('[data-sujet]')?.dataset.sujet ?? '';
+
+function poursuivreMouvements(releves) {
+  if (!releves.size) return;
+  for (const animation of app.getAnimations({ subtree: true })) {
+    const memes = releves.get(animation.animationName);
+    const position = memes?.findIndex(({ sujet }) => sujet === sujetAnime(animation.effect.target)) ?? -1;
+    if (position >= 0) animation.currentTime = memes.splice(position, 1)[0].currentTime;
+  }
+}
+
 function afficher() {
   rendreNavigation();
   let html;
@@ -1025,14 +1072,20 @@ function afficher() {
   else if (token && !etat) html = `${entetePage('Connexion au salon', '')}<div class="panneau chargement"><p class="soft">Reprise du salon ${code}…</p><div></div><div></div></div>`;
   else html = accueil();
   if (html === renduPage) return;
+  const mouvements = releverMouvements();
+  const details = app.querySelectorAll('details');
+  const ouverts = new Map([...details].map(d => [cleDetails(d), d.open]));
+  const aideOuverte = app.querySelector('.aide-popup:popover-open')?.id;
   const focus = document.activeElement;
   const formulaire = app.querySelector('[data-form="sorciere"], [data-form="cupidon"]');
   const valeurs = formulaire?.dataset.numero === String(etat?.partie?.numero) ? new FormData(formulaire) : null;
   const focusCible = focus?.name === 'cible' ? focus.value : null;
   const champActif = formulaire?.contains(focus) ? focus.name : '';
-  const joueursOuverts = app.querySelector('#joueurs-repliables')?.open;
   app.innerHTML = html;
-  if (joueursOuverts && app.querySelector('#joueurs-repliables')) app.querySelector('#joueurs-repliables').open = true;
+  // La page se redessine à chaque nouvelle : ce que la personne a ouvert reste ouvert.
+  for (const d of app.querySelectorAll('details')) if (ouverts.get(cleDetails(d))) d.open = true;
+  if (aideOuverte) app.querySelector(`#${aideOuverte}`)?.showPopover();
+  poursuivreMouvements(mouvements);
   renduPage = html;
   actualiserCompteur();
   if (valeurs) {
@@ -1822,7 +1875,7 @@ document.addEventListener('click', event => {
     afficher();
     const boutonCarte = app.querySelector(`[data-action="${id}"]`);
     boutonCarte?.focus({ preventScroll: true });
-    if (!mouvementReduit.matches) boutonCarte?.animate(
+    if (!mouvementReduit.matches) retournement = boutonCarte?.animate(
       [{ transform: retournee ? 'rotateY(0)' : 'rotateY(180deg)' }, { transform: retournee ? 'rotateY(180deg)' : 'rotateY(0)' }],
       { duration: 500, easing: 'ease-in-out' });
     return;
@@ -1850,7 +1903,7 @@ document.addEventListener('click', event => {
   if (id === 'oublier') {
     delete connus[cible.dataset.code];
     sauvegarde.oublier(cleSession(cible.dataset.code));
-    sauvegarde.ecrire(cleSalons, JSON.stringify(connus));
+    sauvegarde.ecrire(cleSalons, connusEcrits = JSON.stringify(connus));
     afficher();
     return;
   }

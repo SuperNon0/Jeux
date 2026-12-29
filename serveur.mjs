@@ -1,12 +1,14 @@
 import { createServer } from 'node:http';
 import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto';
-import { createReadStream, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, createReadStream, linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { brotliCompress, constants as zlib, gzip } from 'node:zlib';
 import QRCode from 'qrcode';
 import { Partie, verifierConfiguration } from './partie.mjs';
+import { listeRoles } from './public/loup-garou/roles/index.mjs';
 import { modesPassage, porteesPassage, prenoms, votePasse } from './regles.mjs';
 
 const version = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
@@ -20,6 +22,17 @@ const empreinte = (() => {
   }
   return hachage.digest('hex').slice(0, 12);
 })();
+// Empreinte des images et des polices : à part, pour qu’une mise à jour du code ne les fasse pas retélécharger.
+const empreinteMedias = (() => {
+  const hachage = createHash('sha256');
+  for (const dossier of ['illustrations', 'polices']) {
+    const base = new URL(`./public/${dossier}/`, import.meta.url);
+    for (const nom of readdirSync(base, { recursive: true }).filter(nom => /\.(?:png|webp|woff2)$/.test(nom)).sort()) {
+      hachage.update(`${dossier}/${nom}\0`).update(readFileSync(new URL(nom, base))).update('\0');
+    }
+  }
+  return hachage.digest('hex').slice(0, 12);
+})();
 let adresseSite;
 try { adresseSite = configurerAdresse(process.env); }
 catch (incident) {
@@ -27,6 +40,8 @@ catch (incident) {
   process.exit(1);
 }
 const executerFichier = promisify(execFile);
+const compresserBrotli = promisify(brotliCompress);
+const compresserGzip = promisify(gzip);
 const audioInclus = new URL('./public/audio/', import.meta.url);
 const sousTitres = JSON.parse(readFileSync(new URL('./public/annonces.json', import.meta.url), 'utf8'));
 const etatLocal = process.env.JEUX_ETAT ? resolve(process.env.JEUX_ETAT) : null;
@@ -124,25 +139,49 @@ function charger() {
   let contenu;
   try { contenu = readFileSync(fichierDonnees, 'utf8'); }
   catch (incident) { if (incident.code === 'ENOENT') return; throw incident; }
-  const archive = JSON.parse(contenu);
-  if (archive.version !== 1 || !Array.isArray(archive.salons)) throw new Error('Version de sauvegarde Jeux inconnue.');
+  let archive;
+  try { archive = JSON.parse(contenu); }
+  catch {
+    // Fichier abîmé (disque plein, coupure) : on le met de côté sans le perdre, et le site démarre quand même.
+    const copie = mettreDeCote();
+    console.error(`Sauvegarde illisible, gardée dans ${copie}. Jeux démarre sans les anciens salons.`);
+    return;
+  }
+  if (archive?.version !== 1 || !Array.isArray(archive.salons)) throw new Error('Version de sauvegarde Jeux inconnue.');
   son = archive.son ?? son;
   compositions = archive.compositions ?? compositions;
-  for (const { sessions, demandes, partie, ...entree } of archive.salons) {
-    entree.config.narration = false;
-    entree.config.roleSecondes ??= dureeRoleDefaut;
-    if (entree.demo) {
-      entree.config.maire = true;
-      if (!entree.config.debatSecondes) entree.config.debatSecondes = dureeDebatDemo;
+  let copie;
+  for (const enregistre of archive.salons) {
+    try { chargerSalon(enregistre, archive.date); }
+    catch (incident) {
+      // Un seul salon abîmé ne doit pas empêcher les autres de reprendre.
+      copie ??= mettreDeCote();
+      console.error(`Salon ${enregistre?.code ?? 'inconnu'} illisible, gardé dans ${copie} : ${incident.message}`);
     }
-    const salon = { ...entree, presence: new Map(), sessions: new Map(sessions), demandes: new Map(demandes),
-      partie: partie ? Partie.charger(partie, entree.joueurs, entree.config) : null };
-    if (entree.demo && salon.partie?.tour.type === 'debat' && !partie.tour.echeance && !partie.tour.preparation) {
-      salon.partie.tour.echeance = (partie.pauseDepuis ?? archive.date) + dureeDebatDemo * 1000;
-    }
-    salon.partie?.geler('absence', archive.date);
-    salons.set(salon.code, salon);
   }
+}
+
+function mettreDeCote() {
+  const copie = `${fichierDonnees}.illisible-${Date.now()}`;
+  // Un lien ne prend aucune place, même disque plein, et chaque sauvegarde crée un fichier neuf : l’ancien reste intact.
+  try { linkSync(fichierDonnees, copie); } catch { copyFileSync(fichierDonnees, copie); }
+  return copie;
+}
+
+function chargerSalon({ sessions, demandes, partie, ...entree }, date) {
+  entree.config.narration = false;
+  entree.config.roleSecondes ??= dureeRoleDefaut;
+  if (entree.demo) {
+    entree.config.maire = true;
+    if (!entree.config.debatSecondes) entree.config.debatSecondes = dureeDebatDemo;
+  }
+  const salon = { ...entree, presence: new Map(), sessions: new Map(sessions), demandes: new Map(demandes),
+    partie: partie ? Partie.charger(partie, entree.joueurs, entree.config) : null };
+  if (entree.demo && salon.partie?.tour.type === 'debat' && !partie.tour.echeance && !partie.tour.preparation) {
+    salon.partie.tour.echeance = (partie.pauseDepuis ?? date) + dureeDebatDemo * 1000;
+  }
+  salon.partie?.geler('absence', date);
+  salons.set(salon.code, salon);
 }
 
 const estBot = (salon, id) => salon.bots?.includes(id) === true;
@@ -345,7 +384,7 @@ function vue(salon, joueur) {
   const partie = salon.cloture ? null : salon.partie?.vue(joueur);
   if (partie && anime) partie.peutPasser = passerDisponibles(salon).length > 0;
   if (partie?.annonceLue) partie.sousTitre = partie.messageEliminationLue ?? sousTitres[partie.annonceLue];
-  return {
+  const etat = {
     code: salon.code, version, total: salon.total, joueur, hote, anime, hoteId: salon.config.hote, cohoteId: salon.config.cohote,
     demo: salon.demo, horloge: Date.now(), son,
     joueurs: salon.joueurs.map(j => ({ ...j, bot: estBot(salon, j.id), enLigne: !salon.cloture && enLigne(salon, j.id) })),
@@ -359,6 +398,16 @@ function vue(salon, joueur) {
       id, nom: salon.joueurs.find(j => j.id === joueur).nom,
     })) : [],
   };
+  // Signature de tout ce qui s’affiche, sans l’heure ni la dernière activité, qui changent à chaque appel.
+  const { horloge, resume: { activite, ...resumeStable }, ...stable } = etat;
+  etat.signature = createHash('sha1').update(JSON.stringify([stable, resumeStable])).digest('base64url');
+  return etat;
+}
+
+// Le téléphone envoie la signature qu’il affiche déjà : si rien n’a bougé, la réponse tient en une ligne.
+function vueSiChangee(salon, joueur, connue) {
+  const etat = vue(salon, joueur);
+  return connue && connue === etat.signature ? { inchange: true, horloge: etat.horloge } : etat;
 }
 
 // Seules actions possibles depuis /jouer. Tout le reste (lancer, réglages, bots, co-hôte, reprises, narration…) est côté hôte.
@@ -417,7 +466,7 @@ function gerer(salon, action, data, token, mode) {
   const joueur = salon.sessions.get(token);
   if (!joueur) throw Object.assign(new Error('Session expirée. Demande à reprendre ta place.'), { status: 401 });
   if (action === 'apercu') return resume(salon, joueur);
-  if (salon.cloture) return action === 'etat' ? vue(salon, joueur) : resume(salon, joueur);
+  if (salon.cloture) return action === 'etat' ? vueSiChangee(salon, joueur, data.signature) : resume(salon, joueur);
   if (action === 'absence') {
     salon.presence.delete(joueur);
     if (joueur === salon.config.hote) salon.config.narration = false;
@@ -426,7 +475,7 @@ function gerer(salon, action, data, token, mode) {
   }
   pointer(salon, joueur);
   if (actualiserPartie(salon)) sauvegarder();
-  if (action === 'etat') return vue(salon, joueur);
+  if (action === 'etat') return vueSiChangee(salon, joueur, data.signature);
   if (action === 'agir') {
     if (!salon.partie) throw new Error('La partie n’a pas commencé.');
     const precedent = fichierDonnees && structuredClone(salon.partie.sauvegarde());
@@ -693,17 +742,27 @@ async function lire(req) {
     texte += morceau;
     if (texte.length > 8192) throw Object.assign(new Error('Requête trop grande.'), { status: 413 });
   }
-  const data = texte ? JSON.parse(texte) : {};
+  let data;
+  try { data = texte ? JSON.parse(texte) : {}; } catch { throw erreurHttp(400, 'Requête invalide.'); }
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Requête invalide.');
   return data;
 }
 
 function json(res, status, objet) {
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Jeux-Version': version });
-  res.end(JSON.stringify(objet));
+  const entetes = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Jeux-Version': version };
+  const contenu = Buffer.from(JSON.stringify(objet));
+  // Une vue de partie pèse 3 à 17 Ko : compressée, quatre à six fois moins. Les petites réponses partent telles quelles.
+  if (contenu.length < 1400 || !/\bgzip\b/.test(res.req.headers['accept-encoding'] ?? '')) {
+    res.writeHead(status, { ...entetes, 'Content-Length': contenu.length });
+    return res.end(contenu);
+  }
+  compresserGzip(contenu, { level: 5 }).then(compresse => {
+    res.writeHead(status, { ...entetes, 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding', 'Content-Length': compresse.length });
+    res.end(compresse);
+  }).catch(() => res.destroy());
 }
 
-const formats = { html: 'text/html; charset=utf-8', css: 'text/css; charset=utf-8', js: 'text/javascript; charset=utf-8', mjs: 'text/javascript; charset=utf-8', png: 'image/png', svg: 'image/svg+xml', woff2: 'font/woff2', mp3: 'audio/mpeg', ico: 'image/x-icon', webmanifest: 'application/manifest+json; charset=utf-8' };
+const formats = { html: 'text/html; charset=utf-8', css: 'text/css; charset=utf-8', js: 'text/javascript; charset=utf-8', mjs: 'text/javascript; charset=utf-8', png: 'image/png', svg: 'image/svg+xml', woff2: 'font/woff2', mp3: 'audio/mpeg', ico: 'image/x-icon', webmanifest: 'application/manifest+json; charset=utf-8', webp: 'image/webp' };
 const lienDeconnexion = '/outpost.goauthentik.io/sign_out';
 // Fichiers utiles à tout le monde : servis à la racine (hôte) et sous /jouer (joueurs).
 const fichierCommun = /^\/(?:(?:style|encre|polices)\.css|app\.js|icones\.svg|favicon\.ico|polices\/[a-z0-9-]+\.woff2|illustrations\/(?:roles\/)?[a-z-]+\.png|loup-garou\/roles\/[a-z-]+\.mjs|audio\/[a-z0-9-]+\.mp3)$/;
@@ -715,7 +774,11 @@ function pageIndex(racine) {
   const appli = racine ? '' : `<link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" type="image/png" sizes="192x192" href="/icones/icone-192.png">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">`;
+  // Les rôles sont annoncés tout de suite : sans ça, le navigateur les découvre un par un après app.js.
+  const modules = listeRoles.map(({ id }) => `/loup-garou/roles/${id}.mjs`).concat('/loup-garou/roles/index.mjs')
+    .map(fichier => `<link rel="modulepreload" href="${racine}${fichier}?v=${empreinte}">`).join('\n  ');
   return indexModele.replaceAll('__JEUX_VERSION__', version).replaceAll('__EMPREINTE__', empreinte)
+    .replaceAll('__MEDIAS__', empreinteMedias).replace('__MODULES__', modules)
     .replaceAll('__RACINE__', racine).replace('__APPLI__', appli);
 }
 const pages = { '': pageIndex(''), '/jouer': pageIndex('/jouer') };
@@ -728,16 +791,42 @@ function texteServi(fichier, racine) {
   if (/\.m?js$/.test(fichier)) {
     texte = texte.replace(/(\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)(['"])(\.{1,2}\/[^'"?]+\.m?js)\2/g, `$1$2$3?v=${empreinte}$2`);
   }
-  if (fichier.endsWith('.css') && racine) texte = texte.replace(/url\((['"]?)\/(?!\/)/g, `url($1${racine}/`);
+  // Images et polices des CSS : bon préfixe, et empreinte des médias pour le cache long.
+  if (fichier.endsWith('.css')) {
+    texte = texte.replace(/url\((['"]?)\/?((?:illustrations|polices)\/[^'")?]+)\1\)/g, `url($1${racine}/$2?v=${empreinteMedias}$1)`);
+  }
   if (fichier === '/sw.js') texte = texte.replaceAll('__JEUX_SW_VERSION__', `${version}-${empreinte}`);
   const contenu = Buffer.from(texte);
-  const resultat = { contenu, etiquette: `"${createHash('sha256').update(contenu).digest('base64url').slice(0, 22)}"` };
+  const resultat = { contenu, etiquette: `"${createHash('sha256').update(contenu).digest('base64url').slice(0, 22)}"`, encodages: new Map() };
   textesCalcules.set(cle, resultat);
   return resultat;
 }
 
+// Texte compressé une seule fois par format, puis gardé en mémoire : app.js passe de 114 à 31 Ko.
+function contenuCompresse(texte, accepte) {
+  const format = /\bbr\b/.test(accepte) ? 'br' : /\bgzip\b/.test(accepte) ? 'gzip' : null;
+  if (!format) return null;
+  if (!texte.encodages.has(format)) {
+    texte.encodages.set(format, format === 'br'
+      ? compresserBrotli(texte.contenu, { params: { [zlib.BROTLI_PARAM_QUALITY]: 9, [zlib.BROTLI_PARAM_SIZE_HINT]: texte.contenu.length } })
+      : compresserGzip(texte.contenu, { level: 9 }));
+  }
+  return texte.encodages.get(format).then(contenu => ({ format, contenu }));
+}
+
+// Étiquette tirée du contenu : une mise à jour change la date de tous les fichiers, pas ce qu’ils contiennent.
+const etiquettes = new Map();
+async function etiquetteFichier(local, infos) {
+  const cle = String(local);
+  const connue = etiquettes.get(cle);
+  if (connue?.date === infos.mtimeMs && connue.taille === infos.size) return connue.etiquette;
+  const etiquette = `"${createHash('sha256').update(await readFile(local)).digest('base64url').slice(0, 22)}"`;
+  etiquettes.set(cle, { date: infos.mtimeMs, taille: infos.size, etiquette });
+  return etiquette;
+}
+
 function configuration(mode) {
-  return { mode, version, adresseJoueurs: adresseSite?.origin ?? null, son, prenoms: listePrenoms,
+  return { mode, version, medias: empreinteMedias, adresseJoueurs: adresseSite?.origin ?? null, son, prenoms: listePrenoms,
     ...(mode === 'hote' && { compositions, deconnexion: lienDeconnexion }) };
 }
 
@@ -747,14 +836,23 @@ function envoyerPage(req, res, racine) {
   return res.end(req.method === 'GET' ? page : undefined);
 }
 
+// La passerelle peut affaiblir l’étiquette (« W/ ») quand elle compresse : on compare sans ce préfixe.
+const memeEtiquette = (req, etiquette) => String(req.headers['if-none-match'] ?? '').split(',')
+  .some(recue => recue.trim().replace(/^W\//, '') === etiquette);
+
 async function servirFichier(req, res, url, fichier, racine) {
   const extension = fichier.split('.').at(-1);
-  const cacheLong = url.searchParams.get('v') === empreinte;
+  const texte = ['css', 'js', 'mjs', 'svg', 'webmanifest'].includes(extension);
+  const cacheLong = url.searchParams.get('v') === (['png', 'woff2'].includes(extension) ? empreinteMedias : empreinte);
   const entetes = { 'Content-Type': formats[extension], 'Cache-Control': cacheLong ? 'public, max-age=31536000, immutable' : 'no-cache' };
-  if (['css', 'js', 'mjs'].includes(extension)) {
-    const { contenu, etiquette } = texteServi(fichier, racine);
-    entetes.ETag = etiquette;
-    if (req.headers['if-none-match'] === etiquette) { res.writeHead(304, entetes); return res.end(); }
+  if (texte) {
+    const servi = texteServi(fichier, racine);
+    entetes.ETag = servi.etiquette;
+    entetes.Vary = 'Accept-Encoding';
+    if (memeEtiquette(req, servi.etiquette)) { res.writeHead(304, entetes); return res.end(); }
+    const compresse = await contenuCompresse(servi, req.headers['accept-encoding'] ?? '');
+    const contenu = compresse?.contenu ?? servi.contenu;
+    if (compresse) entetes['Content-Encoding'] = compresse.format;
     res.writeHead(200, { ...entetes, 'Content-Length': contenu.length });
     return res.end(req.method === 'GET' ? contenu : undefined);
   }
@@ -765,10 +863,22 @@ async function servirFichier(req, res, url, fichier, racine) {
     infos = await stat(remplacement).catch(() => null);
     if (infos?.isFile()) local = remplacement;
   }
-  if (typeof local !== 'string') infos = await stat(local).catch(() => null);
+  // Illustrations : la version WebP, huit fois plus légère, si le navigateur la lit. Le PNG reste pour les autres.
+  if (fichier.startsWith('/illustrations/')) {
+    entetes.Vary = 'Accept';
+    if (/\bimage\/webp\b/.test(req.headers.accept ?? '')) {
+      const legere = new URL(`./public${fichier.replace(/\.png$/, '.webp')}`, import.meta.url);
+      infos = await stat(legere).catch(() => null);
+      if (infos?.isFile()) {
+        local = legere;
+        entetes['Content-Type'] = formats.webp;
+      }
+    }
+  }
+  if (!infos?.isFile()) infos = await stat(local).catch(() => null);
   if (!infos?.isFile()) return json(res, 404, { erreur: 'Fichier introuvable.' });
-  entetes.ETag = `W/"${infos.size.toString(36)}-${Math.floor(infos.mtimeMs).toString(36)}"`;
-  if (!req.headers.range && req.headers['if-none-match'] === entetes.ETag) { res.writeHead(304, entetes); return res.end(); }
+  entetes.ETag = await etiquetteFichier(local, infos);
+  if (!req.headers.range && memeEtiquette(req, entetes.ETag)) { res.writeHead(304, entetes); return res.end(); }
   let debut = 0;
   let fin = infos.size - 1;
   let status = 200;
@@ -806,12 +916,14 @@ async function routeSalon(req, res, url, code, action, mode) {
     return json(res, 200, { joueurs });
   }
   if (req.method === 'GET' && action === 'qr') {
-    const invitation = new URL(url.searchParams.get('url'));
-    if (!['http:', 'https:'].includes(invitation.protocol) || invitation.pathname !== `/jouer/${code}` ||
+    const lien = url.searchParams.get('url') ?? '';
+    const invitation = URL.canParse(lien) ? new URL(lien) : null;
+    if (!invitation || !['http:', 'https:'].includes(invitation.protocol) || invitation.pathname !== `/jouer/${code}` ||
         invitation.search || invitation.hash || invitation.username || invitation.password || invitation.href.length > 250 ||
         (adresseSite && invitation.origin !== adresseSite.origin)) throw new Error('Lien d’invitation invalide.');
     const png = await QRCode.toBuffer(invitation.href, { width: 240, margin: 2 });
-    res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store' });
+    // Le même lien donne toujours la même image : inutile de la refaire à chaque arrivée d’un joueur.
+    res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'private, max-age=3600' });
     return res.end(png);
   }
   if (req.method !== 'POST') return json(res, 405, { erreur: 'Méthode invalide.' });

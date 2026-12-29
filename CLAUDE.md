@@ -21,6 +21,10 @@ Le site est publié derrière la passerelle de Noë (Authentik), à **une seule 
 ## Fichiers et cache
 
 - Chaque lien vers un CSS ou JS porte `?v=<empreinte>`, calculée au démarrage à partir du contenu de `public/` (pas du commit). Les imports entre modules la reçoivent aussi (réécrits par `texteServi()`). Cache long seulement avec la bonne empreinte, sinon `Cache-Control: no-cache`.
+- Images et polices ont leur propre empreinte (`empreinteMedias`), pour ne pas être retéléchargées à chaque mise à jour du code.
+- Chaque illustration PNG a sa version `.webp` à côté (créée par `npm run image-role`, vérifiée par les tests). L'adresse reste en `.png` : le serveur envoie le WebP aux navigateurs qui le lisent.
+- Textes et JSON voyagent compressés. `etat` renvoie une `signature` ; si le téléphone la renvoie et que rien n'a changé, la réponse est seulement `{ inchange, horloge }`. Toute donnée qui change sans arrêt (compteur, heure) doit rester hors de la signature.
+- Sauvegarde illisible : le serveur la copie en `etat.json.illisible-<date>` et démarre quand même.
 - Version : `package.json` et `package-lock.json`, à monter à chaque changement. Le serveur l'envoie dans `X-Jeux-Version` ; les pages se rechargent toutes seules après une mise à jour.
 - `/sante` répond `ok` (utilisé par les scripts d'installation et de mise à jour).
 
