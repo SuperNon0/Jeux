@@ -1,0 +1,136 @@
+[
+  {
+    "version": "0.12.0",
+    "date": "2026-12-29",
+    "titre": "Jeux rejoint le panel",
+    "points": [
+      "Le panel de tes sites peut mettre Jeux à jour, le sauvegarder et revenir à la version d’avant",
+      "Une seule commande dans le conteneur fait le passage, en gardant tes salons, ton carnet et tes annonces"
+    ],
+    "corrections": []
+  },
+  {
+    "version": "0.11.0",
+    "date": "2026-12-29",
+    "titre": "Dix idées choisies par Noë",
+    "points": [
+      "Carnet des soirées : chaque partie finie, les victoires et les titres de chacun",
+      "Ambiance sonore de nuit et de jour, et bouton Répéter pour le narrateur",
+      "Image de fin de partie à partager",
+      "Équilibre de la partie affiché pendant la création du salon",
+      "L’écran reste allumé pendant la partie, et le téléphone signale quand c’est à toi de jouer",
+      "Les téléphones réagissent tout de suite",
+      "Les vieux salons terminés s’effacent tout seuls après 30 jours"
+    ],
+    "corrections": [
+      "Dos des cartes recentré"
+    ]
+  },
+  {
+    "version": "0.10.1",
+    "date": "2026-12-29",
+    "titre": "Plus rapide",
+    "points": [],
+    "corrections": [
+      "Pages huit fois plus légères et échanges réduits",
+      "Petits défauts corrigés"
+    ]
+  },
+  {
+    "version": "0.10.0",
+    "date": "2026-12-04",
+    "titre": "Une seule adresse",
+    "points": [
+      "Jeux passe derrière la connexion commune, sur jeux.super-nono.cc",
+      "Les joueurs entrent par /jouer, sans compte",
+      "Jeux s’installe sur l’écran d’accueil"
+    ],
+    "corrections": []
+  },
+  {
+    "version": "0.9.4",
+    "date": "2026-11-24",
+    "titre": "Rechargement automatique",
+    "points": [
+      "Les pages ouvertes se rechargent toutes seules après une mise à jour"
+    ],
+    "corrections": []
+  },
+  {
+    "version": "0.9.3",
+    "date": "2026-11-24",
+    "titre": "Illustration de la Petite Fille",
+    "points": [
+      "La Petite Fille a sa carte illustrée"
+    ],
+    "corrections": []
+  },
+  {
+    "version": "0.9.2",
+    "date": "2026-11-24",
+    "titre": "Amoureux",
+    "points": [
+      "Les amoureux voient la carte de leur partenaire"
+    ],
+    "corrections": []
+  },
+  {
+    "version": "0.9.1",
+    "date": "2026-11-24",
+    "titre": "Suivi pour les morts",
+    "points": [
+      "Les joueurs éliminés peuvent suivre la partie",
+      "Le successeur du maire est tiré au sort"
+    ],
+    "corrections": []
+  },
+  {
+    "version": "0.9.0",
+    "date": "2026-11-24",
+    "titre": "Journal et réglages",
+    "points": [
+      "Journal des morts et suivi de la partie pour le meneur",
+      "Réglages modifiables avant le tirage",
+      "Phrases du narrateur avec les prénoms"
+    ],
+    "corrections": []
+  },
+  {
+    "version": "0.8.5",
+    "date": "2026-11-24",
+    "titre": "Règles relues",
+    "points": [],
+    "corrections": [
+      "Chasseur, Gardien, Cupidon et narrateur corrigés"
+    ]
+  },
+  {
+    "version": "0.8.4",
+    "date": "2026-11-24",
+    "titre": "Petite Fille",
+    "points": [
+      "La Petite Fille se joue à la table, sans action sur le téléphone"
+    ],
+    "corrections": []
+  },
+  {
+    "version": "0.8.0",
+    "date": "2026-11-21",
+    "titre": "Deux nouveaux rôles",
+    "points": [
+      "Enfant sauvage et Ivrogne",
+      "Le Salvateur s’appelle maintenant Gardien"
+    ],
+    "corrections": []
+  },
+  {
+    "version": "0.7.0",
+    "date": "2026-11-21",
+    "titre": "Voix du narrateur",
+    "points": [
+      "Nouvelle voix du narrateur",
+      "Un fichier par rôle, pour en ajouter facilement"
+    ],
+    "corrections": []
+  }
+]

@@ -18,6 +18,14 @@ Le site est publié derrière la passerelle de Noë (Authentik), à **une seule 
 - Anciennes adresses `hote-jeux.super-nono.cc` et `jouer.super-nono.cc` : redirigées vers l'adresse unique.
 - Notifications : aucune aujourd'hui. Si un jour il en faut : BotPanel (`POST {BOTPANEL_URL}/api/notify`, adresse locale), jamais Discord en direct. Pas de MCP aujourd'hui ; s'il en faut un : guichet OAuth du kit (`passerelle/docs/mcp-oauth.md`).
 
+## Panel : l’agent
+
+- `passerelle.json` est la fiche lue par l’agent du panel (compte `jeux`, service `jeux`, commandes, `/sante` sur le port 3000, sauvegarde de `data`). `nouveautes.json` donne la version affichée dans le panel : la plus récente en tête (`tests/panel.test.mjs` vérifie tout ça).
+- Le conteneur est une copie Git dans `/opt/jeux`. **Les données vivent dans `/opt/jeux/data`** (`JEUX_ETAT`), hors de Git : l’agent ne sauvegarde que ce qui est dans le dossier du site.
+- `npm ci` garde son cache dans `/opt/jeux/.npm-cache` : un retour à la version d’avant marche même sans Internet.
+- `install/jeux-install.sh` sert à tout : conteneur neuf, passage d’une ancienne installation, remise d’aplomb. Lancé par Noë, jamais par l’app. Le bouton « Mettre à jour » de l’administration n’apparaît que sur une ancienne installation.
+- Pas de module `identite` dans la fiche : le hub donnerait une clé à Jeux, qui n’en lit aucune.
+
 ## Fichiers et cache
 
 - Chaque lien vers un CSS ou JS porte `?v=<empreinte>`, calculée au démarrage à partir du contenu de `public/` (pas du commit). Les imports entre modules la reçoivent aussi (réécrits par `texteServi()`). Cache long seulement avec la bonne empreinte, sinon `Cache-Control: no-cache`.
@@ -25,9 +33,9 @@ Le site est publié derrière la passerelle de Noë (Authentik), à **une seule 
 - Chaque illustration PNG a sa version `.webp` à côté (créée par `npm run image-role`, vérifiée par les tests). L'adresse reste en `.png` : le serveur envoie le WebP aux navigateurs qui le lisent.
 - Textes et JSON voyagent compressés. `etat` renvoie une `signature` ; si le téléphone la renvoie et que rien n'a changé, la réponse est seulement `{ inchange, horloge }`. Toute donnée qui change sans arrêt (compteur, heure) doit rester hors de la signature.
 - **Carnet** : `donnees/carnet.json`, réécrit seulement quand une partie finit (`noterPartiesFinies`) ou qu’on efface une personne. Lu et effacé par `/api/admin/carnet…`, jamais sous `/jouer`. Les salons finis depuis 30 jours s’effacent (`faireLeMenage`), leur résultat reste.
-- Un nouveau fichier de code va sous `public/` : `install/jeux-update.sh` ne copie que `partie.mjs`, `regles.mjs`, `serveur.mjs`, `public/` et les `package*.json`. Les modules de l’hôte (`equilibre`, `carnet`, `ambiance`) et `image-fin` se chargent à la demande, pour garder la page des joueurs légère.
+- Un nouveau fichier de code va sous `public/` : l’ancienne mise à jour (`install/jeux-update.sh`, encore utilisée tant que le conteneur n’est pas passé au panel) ne copie que `partie.mjs`, `regles.mjs`, `serveur.mjs`, `public/` et les `package*.json`. Ne supprime pas ce script : sans lui, ces installations refusent les nouvelles versions. Les modules de l’hôte (`equilibre`, `carnet`, `ambiance`) et `image-fin` se chargent à la demande, pour garder la page des joueurs légère.
 - Sauvegarde illisible : le serveur la copie en `etat.json.illisible-<date>` et démarre quand même.
-- Version : `package.json` et `package-lock.json`, à monter à chaque changement. Le serveur l'envoie dans `X-Jeux-Version` ; les pages se rechargent toutes seules après une mise à jour.
+- Version : `package.json`, `package-lock.json` et une entrée en tête de `nouveautes.json`, à monter à chaque changement. Le serveur l'envoie dans `X-Jeux-Version` ; les pages se rechargent toutes seules après une mise à jour.
 - `/sante` répond `ok` (utilisé par les scripts d'installation et de mise à jour).
 
 ## Style : ne rien changer

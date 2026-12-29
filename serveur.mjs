@@ -752,7 +752,7 @@ async function statutMaintenance() {
 async function planifierMiseAJour(confirme) {
   if (!confirme) throw erreurHttp(400, 'Confirme le redémarrage avant de lancer la mise à jour.');
   const maintenance = await statutMaintenance();
-  if (!maintenance.actif) throw erreurHttp(503, 'Le service de mise à jour n’est pas installé dans ce conteneur.');
+  if (!maintenance.actif) throw erreurHttp(503, 'Jeux se met à jour depuis le panel de tes sites.');
   if (['en-attente', 'en-cours'].includes(maintenance.statut)) throw erreurHttp(409, 'Une mise à jour est déjà en cours.');
   try { await writeFile(demandeMiseAJour, '', { flag: 'wx', mode: 0o600 }); }
   catch (incident) {

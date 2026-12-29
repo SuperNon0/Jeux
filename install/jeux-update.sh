@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Ancien bouton « Mettre à jour » (installation par archive, avant le panel). À garder dans le dépôt : sans ce fichier,
+# une ancienne installation refuse les nouvelles versions. install/jeux-install.sh le retire du conteneur.
 set -Eeuo pipefail
 
 application=/opt/jeux

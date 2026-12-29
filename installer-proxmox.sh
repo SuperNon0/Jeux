@@ -3,7 +3,7 @@ set -Eeuo pipefail
 
 source_script=$(realpath -- "${BASH_SOURCE[0]}")
 projet=$(dirname -- "$source_script")
-fichiers=(package.json package-lock.json partie.mjs regles.mjs serveur.mjs public install/jeux-install.sh install/jeux-update.sh)
+fichiers=(install/jeux-install.sh)
 marqueur='__ARCHIVE_JEUX_BASE64__'
 ligne_archive() { awk -v marqueur="$marqueur" '$0 == marqueur { print NR+1; exit }' "$source_script"; }
 
@@ -103,8 +103,6 @@ pct create "$ctid" "$volume" --hostname "$nom" --unprivileged 1 \
   --net0 "name=eth0,bridge=$pont,ip=$reseau"
 creation=1
 pct start "$ctid"
-pct push "$ctid" "$dossier/jeux.tar.gz" /tmp/jeux-install.tar.gz --perms 0600
-
 tar -xOzf "$dossier/jeux.tar.gz" install/jeux-install.sh > "$dossier/installer-conteneur.sh"
 pct push "$ctid" "$dossier/installer-conteneur.sh" /tmp/jeux-install.sh --perms 0600
 pct exec "$ctid" -- bash /tmp/jeux-install.sh "$port"

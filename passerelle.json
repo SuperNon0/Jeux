@@ -1,0 +1,15 @@
+{
+  "format": 1,
+  "nom": "Jeux",
+  "langage": "node",
+  "utilisateur": "jeux",
+  "service": { "type": "systemd", "nom": "jeux" },
+  "installer": [
+    "PATH=/opt/jeux-node/bin:$PATH npm ci --omit=dev --ignore-scripts --no-audit --no-fund --no-update-notifier --prefer-offline --cache .npm-cache",
+    "/opt/jeux-node/bin/node --check serveur.mjs"
+  ],
+  "sante": "http://127.0.0.1:3000/sante",
+  "sauvegarde": { "chemins": ["data"] },
+  "modules": ["maj", "version", "statut"],
+  "nouveautes": "nouveautes.json"
+}

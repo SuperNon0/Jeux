@@ -1208,11 +1208,11 @@ function panneauAdmin() {
       }).join('')}</ul>` : '<p class="soft">Aucun salon enregistré pour le moment.</p>'}
     </section>
     <section class="panneau pile" id="admin-maj" tabindex="-1">
-      <div><h2 class="ttl">Mise à jour ${aide('maj', 'Mise à jour', 'La mise à jour installe la version publiée sur GitHub. Le jeu redémarre brièvement. Les salons sauvegardés et les audios sont conservés.')}</h2><small class="mono muted">Version ${echapper(version)}</small></div>
+      <div><h2 class="ttl">Mise à jour ${aide('maj', 'Mise à jour', 'La version publiée sur GitHub est installée. Le jeu redémarre brièvement. Les salons sauvegardés et les audios sont conservés.')}</h2><small class="mono muted">Version ${echapper(version)}</small></div>
       ${maintenance.actif ? `<p class="notice">${icone(maintenanceEnCours() ? 'hourglass' : maintenance.statut === 'echec' ? 'alert' : 'check', 18)}
         ${echapper(libelleMaintenance(maintenance))}${maintenance.statut === 'echec' ? ' · Consulte les journaux du conteneur.' : ''}</p>
         ${action('Mettre à jour', 'download', 'confirmer-maj', 'pri', maintenanceEnCours() ? 'disabled' : '')}`
-        : '<p class="soft">Le service de mise à jour doit être installé sur le conteneur.</p>'}
+        : '<p class="soft">Jeux se met à jour depuis le panel de tes sites : Sites, puis Jeux. Tes données sont sauvegardées avant, et la version d’avant revient toute seule si la nouvelle ne démarre pas.</p>'}
       ${erreurAdmin ? `<p class="notice avertissement">${echapper(erreurAdmin)}</p>` : ''}
     </section>
   </div><section class="panneau pile" id="admin-audio" tabindex="-1">
