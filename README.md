@@ -67,21 +67,27 @@ Jeux s’installe comme une appli (manifeste, icônes, service worker). Les éta
 Une fois connecté par la passerelle, ouvre **Administration** pour voir tous les salons du serveur, y compris les salons en pause. Le panneau affiche leur état et le nombre de joueurs, sans afficher leurs cartes ni leurs votes.
 
 - **Tous les salons** permet de terminer un salon et de garder son entrée dans le panneau. **Supprimer** retire définitivement le salon et les accès des joueurs. Un salon terminé s’efface tout seul après 30 jours sans visite. Un salon en attente ou en pause reste.
-- **Carnet** (dans le menu, ou **Plus → Carnet des soirées**) garde chaque partie finie : date, joueurs, rôles, camp gagnant et récit complet, avec les victoires, les séries et quelques titres par prénom. Seul l’hôte le voit. La corbeille efface une personne de toutes les parties. Les démos ne comptent pas. Fichier : `/var/lib/jeux/donnees/carnet.json`.
+- **Carnet** (dans le menu, ou **Plus → Carnet des soirées**) garde chaque partie finie : date, joueurs, rôles, camp gagnant et récit complet, avec les victoires, les séries et quelques titres par prénom. Seul l’hôte le voit. La corbeille efface une personne de toutes les parties. Les démos ne comptent pas. Fichier : `/opt/jeux/data/donnees/carnet.json`.
 - **Créer un salon → Compositions partagées** permet d’enregistrer une configuration pour la retrouver depuis un autre navigateur. Pour la modifier, charge-la dans **Composition rapide**, change les règles et choisis **Mettre à jour la composition**.
 - **Essayer la démo** ouvre une partie privée avec quatre joueurs simulés, y compris l’élection du maire.
-- **Annonces audio** permet d’écouter un fichier, de remplacer une annonce existante ou d’ajouter un MP3 à la bibliothèque. Taille maximale de 8 Mio. Dans **Son d’un événement**, tu peux aussi associer un MP3 à une étape du jeu, le préécouter, et régler le volume des annonces et celui de l’**ambiance sonore** (vent et grillons la nuit, brise et oiseaux le jour ; 0 la coupe). Les MP3 importés restent dans `/var/lib/jeux/audio` quand une mise à jour remplace le code.
-- **Mise à jour** récupère la branche `main` de `SuperNon0/Jeux`. Le panneau affiche le téléchargement, la préparation des dépendances, le redémarrage et la vérification du service. S’il ne redémarre pas correctement, le service restaure le dossier précédent. Une fois la nouvelle version en ligne, toutes les pages ouvertes (administration, accueil et téléphones des joueurs) se rechargent d’elles-mêmes en moins de 20 secondes. Les parties et les sessions sauvegardées reprennent après reconnexion. Les journaux sont accessibles avec `journalctl -u jeux-update.service -n 50`.
+- **Annonces audio** permet d’écouter un fichier, de remplacer une annonce existante ou d’ajouter un MP3 à la bibliothèque. Taille maximale de 8 Mio. Dans **Son d’un événement**, tu peux aussi associer un MP3 à une étape du jeu, le préécouter, et régler le volume des annonces et celui de l’**ambiance sonore** (vent et grillons la nuit, brise et oiseaux le jour ; 0 la coupe). Les MP3 importés restent dans `/opt/jeux/data/audio` quand une mise à jour remplace le code.
+- **Mise à jour** : elle se fait depuis le panel de super-nono.cc (**Sites → Jeux**), voir plus bas. Une fois la nouvelle version en ligne, toutes les pages ouvertes (administration, accueil et téléphones des joueurs) se rechargent d’elles-mêmes en moins de 20 secondes. Les parties et les sessions sauvegardées reprennent après reconnexion. Sur une installation d’avant la 0.12.0, le bouton **Mettre à jour** reste là tant que le passage au panel n’est pas fait.
 
-Le déroulement par étapes est inspiré de [Nextcloud Updater](https://github.com/nextcloud/updater/blob/master/index.php). La vérification après redémarrage et le retour à la version précédente suivent le principe de [Home Assistant Supervisor](https://github.com/home-assistant/supervisor/blob/main/supervisor/homeassistant/core.py). L’autorisation avant traitement d’un fichier audio et son passage par un dossier temporaire reprennent un principe d’[Audiobookshelf](https://github.com/advplyr/audiobookshelf/blob/master/server/utils/fileUploadMiddleware.js).
+L’autorisation avant traitement d’un fichier audio et son passage par un dossier temporaire reprennent un principe d’[Audiobookshelf](https://github.com/advplyr/audiobookshelf/blob/master/server/utils/fileUploadMiddleware.js).
 
-Pour équiper un conteneur déjà installé avec l’ancienne version, relance une fois la commande suivante **dans le conteneur LXC Debian**, après publication de cette version sur GitHub :
+### Passer au panel (une seule fois)
 
-```sh
-script=$(curl -fsSL https://raw.githubusercontent.com/SuperNon0/Jeux/main/install/jeux-install.sh) && bash -c "$script"
-```
+L’agent du panel met Jeux à jour, le sauvegarde et revient à la version d’avant si la nouvelle ne démarre pas. Il lit la fiche `passerelle.json` et les versions de `nouveautes.json`. Il a besoin d’une copie Git du dépôt, avec les données dans son dossier (`/opt/jeux/data`).
 
-Cette commande installe aussi le service de mise à jour, son déclencheur et FFmpeg pour valider les fichiers audio importés. Le port détecté dans le service existant est conservé. Pour forcer un autre port, remplace la fin par `bash -c "$script" bash 8080` en adaptant le port.
+1. Lance cette commande **dans le conteneur de Jeux**, en `root` :
+
+   ```sh
+   script=$(curl -fsSL https://raw.githubusercontent.com/SuperNon0/Jeux/main/install/jeux-install.sh) && bash -c "$script"
+   ```
+
+   Elle prépare tout pendant que le jeu tourne, puis le coupe quelques secondes. Elle sauvegarde les données dans `/root/jeux-avant-panel-<date>.tar.gz`, les copie dans `/opt/jeux/data` et garde l’ancien code (`/opt/jeux.avant-panel-<date>`) et les anciennes données (`/var/lib/jeux`). Si la nouvelle version ne répond pas, l’ancienne repart toute seule. Le port est conservé et `/etc/jeux-passerelle.env` n’est pas touché. La commande se relance sans risque : après le passage, elle remet seulement Node.js et le service d’aplomb.
+
+2. Dans le panel : **Sites → Jeux → Brancher l’agent**, avec le dossier `/opt/jeux` et la branche `main`, puis colle dans le conteneur la commande que le panel affiche.
 
 ## Installation autonome sur Proxmox VE
 
@@ -101,7 +107,7 @@ bash /root/installer-jeux-proxmox.run
 
 Le script affiche l’adresse du jeu à la fin. Depuis un téléphone connecté au même réseau, ouvre cette adresse pour créer un salon. Si tu utilises une configuration différente, indique les réglages avant la commande, par exemple `BRIDGE=vmbr1 STORAGE=local-lvm JEUX_PORT=8080 bash /root/installer-jeux-proxmox.run`. Les réglages facultatifs sont `CTID`, `CT_HOSTNAME`, `BRIDGE`, `STORAGE`, `TEMPLATE_STORAGE`, `JEUX_PORT` et `IP_CONFIG` (par exemple `192.168.1.50/24,gw=192.168.1.1`).
 
-Dans le conteneur, les MP3 se trouvent dans `/opt/jeux/public/audio`. Tu peux remplacer un fichier depuis le shell Proxmox avec `pct push ID /chemin/annonce.mp3 /opt/jeux/public/audio/nom-existant.mp3 --perms 0644`. Pour les journaux, lance `pct exec ID -- journalctl -u jeux -n 50` en remplaçant `ID` par le numéro du conteneur.
+Pour remplacer une annonce, passe par **Administration → Annonces audio** : un fichier changé à la main dans `/opt/jeux/public` peut bloquer une mise à jour. Pour les journaux, lance `pct exec ID -- journalctl -u jeux -n 50` en remplaçant `ID` par le numéro du conteneur.
 
 ## Installation manuelle sur Linux
 
@@ -159,7 +165,7 @@ Active ces rôles dans **Personnaliser les règles** à la création du salon. L
 
 ## Retrouver un salon
 
-« Mes salons » conserve les invitations et tes places sur ce navigateur. Si tout le monde ferme le jeu, le salon passe en pause après environ 15 secondes, avec ses rôles, ses votes et l’étape en cours. « Quitter l’écran » marque immédiatement ta place hors ligne. Rouvre le salon pour reprendre. Sur Proxmox, l’état est sauvegardé dans `/var/lib/jeux/donnees`. Tu peux rouvrir ta session après un redémarrage ou une mise à jour.
+« Mes salons » conserve les invitations et tes places sur ce navigateur. Si tout le monde ferme le jeu, le salon passe en pause après environ 15 secondes, avec ses rôles, ses votes et l’étape en cours. « Quitter l’écran » marque immédiatement ta place hors ligne. Rouvre le salon pour reprendre. Sur Proxmox, l’état est sauvegardé dans `/opt/jeux/data/donnees`. Tu peux rouvrir ta session après un redémarrage ou une mise à jour.
 
 L’interface utilise le [kit Encre](https://github.com/SuperNon0/Biblioth-que-de-filme/tree/claude/project-thread-vegilo) avec ses icônes et ses polices locales.
 
