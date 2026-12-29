@@ -3,6 +3,7 @@ export default {
   id: 'villageois',
   nom: 'Villageois',
   camp: 'village',
+  equilibre: 1,
   multiple: true,
   pouvoir: 'Observe, débats et vote pour démasquer les Loups-Garous.',
   art: { image: 'cartes-et-ambiances.png', taille: '300% auto', position: 'center top' },

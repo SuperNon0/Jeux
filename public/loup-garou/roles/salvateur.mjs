@@ -3,6 +3,7 @@ export default {
   id: 'salvateur',
   nom: 'Gardien',
   camp: 'village',
+  equilibre: 3,
   pouvoir: 'Protège une personne de l’attaque des loups, toi compris. D’une nuit à la suivante, choisis une personne différente ou passe ton tour.',
   art: { image: 'roles-extension.png', taille: '200% 200%', position: 'left top' },
   nuit: { rang: 30, titre: 'Choisis qui protéger', icone: 'shield', bouton: 'Protéger', passer: 'Passer cette nuit' },

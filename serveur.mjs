@@ -47,6 +47,7 @@ const sousTitres = JSON.parse(readFileSync(new URL('./public/annonces.json', imp
 const etatLocal = process.env.JEUX_ETAT ? resolve(process.env.JEUX_ETAT) : null;
 const dossierDonnees = etatLocal && resolve(etatLocal, 'donnees');
 const fichierDonnees = dossierDonnees && resolve(dossierDonnees, 'etat.json');
+const fichierCarnet = dossierDonnees && resolve(dossierDonnees, 'carnet.json');
 const dossierAudio = etatLocal && resolve(etatLocal, 'audio');
 const dossierMaintenance = etatLocal && resolve(etatLocal, 'maintenance');
 const dossierCommandes = dossierMaintenance && resolve(dossierMaintenance, 'commandes');
@@ -109,13 +110,20 @@ const presenceValide = 15_000;
 const dureeDebatDemo = 60;
 const dureeRoleDefaut = 60;
 const dureeReprise = 10 * 60_000;
+// Une question « etat » sans rien de neuf attend jusque-là la prochaine nouveauté. Plus court que presenceValide :
+// un téléphone en attente reste « en ligne », et un téléphone disparu se voit toujours en 15 secondes.
+const dureeAttente = 9_000;
+const attentesParPlace = 3;
+const joursAvantMenage = 30;
 const annoncesDisponibles = (await readdir(audioInclus))
   .filter(nom => nomAudio.test(nom)).sort().map(nom => nom.slice(0, -4));
-let son = { associations: {}, volume: 100 };
+let son = { associations: {}, volume: 100, ambiance: 40 };
 let compositions = [];
 let dernierEnregistrement = Date.now();
 
 function sauvegarder() {
+  prevenirAttentes();
+  noterPartiesFinies();
   if (!fichierDonnees) return;
   const date = Date.now();
   const donnees = [...salons.values()].map(({ sessions, demandes, presence, partie, ...salon }) => ({
@@ -148,7 +156,7 @@ function charger() {
     return;
   }
   if (archive?.version !== 1 || !Array.isArray(archive.salons)) throw new Error('Version de sauvegarde Jeux inconnue.');
-  son = archive.son ?? son;
+  son = { ...son, ...archive.son };
   compositions = archive.compositions ?? compositions;
   let copie;
   for (const enregistre of archive.salons) {
@@ -161,10 +169,10 @@ function charger() {
   }
 }
 
-function mettreDeCote() {
-  const copie = `${fichierDonnees}.illisible-${Date.now()}`;
+function mettreDeCote(fichier = fichierDonnees) {
+  const copie = `${fichier}.illisible-${Date.now()}`;
   // Un lien ne prend aucune place, même disque plein, et chaque sauvegarde crée un fichier neuf : l’ancien reste intact.
-  try { linkSync(fichierDonnees, copie); } catch { copyFileSync(fichierDonnees, copie); }
+  try { linkSync(fichier, copie); } catch { copyFileSync(fichier, copie); }
   return copie;
 }
 
@@ -182,6 +190,89 @@ function chargerSalon({ sessions, demandes, partie, ...entree }, date) {
   }
   salon.partie?.geler('absence', date);
   salons.set(salon.code, salon);
+}
+
+// Carnet des soirées : le résultat de chaque partie finie, gardé à part des salons, pour l’hôte seulement.
+// Son fichier n’est réécrit que lorsqu’une partie se termine ou qu’on efface une personne.
+let carnet = [];
+const carnetMax = 2000;
+const chroniquesMax = 200;
+
+function chargerCarnet() {
+  if (!fichierCarnet) return;
+  let contenu;
+  try { contenu = readFileSync(fichierCarnet, 'utf8'); }
+  catch (incident) { if (incident.code === 'ENOENT') return; throw incident; }
+  try {
+    const archive = JSON.parse(contenu);
+    if (archive?.version !== 1 || !Array.isArray(archive.parties)) throw new Error('format inconnu');
+    carnet = archive.parties;
+  } catch (incident) {
+    console.error(`Carnet illisible, gardé dans ${mettreDeCote(fichierCarnet)} : ${incident.message}`);
+  }
+}
+
+function sauvegarderCarnet(nouveau) {
+  if (fichierCarnet) {
+    const temporaire = `${fichierCarnet}.tmp`;
+    try {
+      writeFileSync(temporaire, JSON.stringify({ version: 1, parties: nouveau }), { mode: 0o600, flush: true });
+      renameSync(temporaire, fichierCarnet);
+    } catch (incident) {
+      try { rmSync(temporaire, { force: true }); } catch {}
+      console.error('Échec de sauvegarde du carnet :', incident.code);
+      throw erreurHttp(503, 'Le serveur ne parvient pas à sauvegarder le carnet.');
+    }
+  }
+  carnet = nouveau;
+}
+
+// Chaque partie finie entre une seule fois au carnet, dès l’annonce de la victoire. Les démos n’y vont pas.
+function noterPartiesFinies() {
+  for (const { partie, demo, bots = [], code } of salons.values()) {
+    if (demo || !partie?.gagnant || partie.auCarnet) continue;
+    if (!carnet.some(({ id }) => id === partie.id)) {
+      const { joueurs, ...resultat } = partie.resultat();
+      const entree = { ...resultat, code, joueurs: joueurs.map(({ id, ...joueur }) => ({ ...joueur, ...(bots.includes(id) && { bot: true }) })) };
+      const parties = [...carnet, entree].slice(-carnetMax);
+      // Le récit complet des plus anciennes s’efface ; leur résultat reste.
+      if (parties.length > chroniquesMax) delete parties[parties.length - chroniquesMax - 1].chronique;
+      // Un disque plein ne doit pas bloquer la partie : on réessaie à la sauvegarde suivante.
+      try { sauvegarderCarnet(parties); } catch { continue; }
+    }
+    partie.auCarnet = true;
+  }
+}
+
+const memeNom = (a, b) => a.toLocaleLowerCase('fr') === b.toLocaleLowerCase('fr');
+
+// Efface une personne : ses parties restent pour les autres, mais son prénom disparaît partout, récits compris.
+function effacerPersonne(nom) {
+  if (typeof nom !== 'string' || !carnet.some(partie => partie.joueurs.some(joueur => !joueur.bot && memeNom(joueur.nom, nom)))) {
+    throw erreurHttp(404, 'Cette personne n’est pas dans le carnet.');
+  }
+  const remplacement = 'Quelqu’un';
+  const mot = new RegExp(`(?<![\\p{L}\\p{N}])${nom.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}])`, 'giu');
+  sauvegarderCarnet(carnet.map(partie => partie.joueurs.some(joueur => !joueur.bot && memeNom(joueur.nom, nom)) ? {
+    ...partie,
+    joueurs: partie.joueurs.map(joueur => !joueur.bot && memeNom(joueur.nom, nom) ? { ...joueur, nom: remplacement, efface: true } : joueur),
+    ...(partie.chronique && { chronique: partie.chronique.map(ligne => ({ ...ligne, texte: ligne.texte.replace(mot, remplacement) })) }),
+  } : partie));
+}
+
+// Le récit reste au serveur tant qu’on n’ouvre pas la partie : le carnet entier voyage léger.
+const carnetSansRecits = () => ({ parties: carnet.map(({ chronique, ...partie }) => ({ ...partie, recit: Boolean(chronique?.length) })).reverse() });
+
+// Un salon clôturé, ou dont la dernière partie est finie, s’efface après trente jours sans visite.
+function faireLeMenage(maintenant = Date.now()) {
+  let efface = false;
+  for (const salon of salons.values()) {
+    const fini = salon.cloture || (salon.partie ? salon.partie.gagnant && (salon.demo || salon.partie.auCarnet) : salon.prochainNumero > 0);
+    if (!fini || maintenant - Math.max(salon.activite, salon.cloture || 0) < joursAvantMenage * 86_400_000) continue;
+    salons.delete(salon.code);
+    efface = true;
+  }
+  return efface;
 }
 
 const estBot = (salon, id) => salon.bots?.includes(id) === true;
@@ -246,14 +337,23 @@ function actualiserPartie(salon, maintenant = Date.now()) {
 }
 
 charger();
+chargerCarnet();
+let prochainMenage = 0;
 setInterval(() => {
   try {
     const maintenant = Date.now();
     let change = false;
+    if (maintenant >= prochainMenage) {
+      prochainMenage = maintenant + 3_600_000;
+      noterPartiesFinies();
+      change = faireLeMenage(maintenant);
+    }
     for (const salon of salons.values()) if (actualiserPartie(salon, maintenant)) change = true;
     if (change || (maintenant - dernierEnregistrement >= 30_000 &&
         [...salons.values()].some(salon => salon.activite > dernierEnregistrement))) sauvegarder();
   } catch (incident) { console.error(incident.message); }
+  // Ce qui change avec le temps seul (joueur parti, « passer les absents ») se voit ici, une fois par seconde.
+  repondreAttentes();
 }, 1000).unref();
 
 function pointer(salon, id) {
@@ -410,6 +510,49 @@ function vueSiChangee(salon, joueur, connue) {
   return connue && connue === etat.signature ? { inchange: true, horloge: etat.horloge } : etat;
 }
 
+// Écrans qui réagissent tout de suite : le téléphone laisse sa question ouverte, le serveur répond dès que sa vue change.
+const attentes = new Set();
+let reveilPrevu = false;
+
+function prevenirAttentes() {
+  if (reveilPrevu || !attentes.size) return;
+  reveilPrevu = true;
+  // Une seule vérification par lot de changements, une fois la requête en cours terminée.
+  setImmediate(() => { reveilPrevu = false; repondreAttentes(); });
+}
+
+function repondreAttentes(tout = false) {
+  for (const attente of [...attentes]) attente.verifier(tout);
+}
+
+function attendreChangement(res, salon, token, signature) {
+  if ([...attentes].filter(attente => attente.token === token).length >= attentesParPlace) return null;
+  return new Promise((resolve, reject) => {
+    const finir = (suite, valeur) => {
+      if (!attentes.delete(attente)) return;
+      clearTimeout(attente.minuterie);
+      res.off('close', attente.abandon);
+      suite(valeur);
+    };
+    const attente = {
+      token,
+      abandon: () => finir(resolve, null),
+      verifier(tout) {
+        try {
+          const joueur = salon.sessions.get(token);
+          if (salons.get(salon.code) !== salon) throw erreurHttp(404, 'Ce salon n’existe plus.');
+          if (!joueur) throw erreurHttp(401, 'Session expirée. Demande à reprendre ta place.');
+          const vue = vueSiChangee(salon, joueur, signature);
+          if (tout || !vue.inchange) finir(resolve, vue);
+        } catch (incident) { finir(reject, incident); }
+      },
+    };
+    attente.minuterie = setTimeout(() => attente.verifier(true), dureeAttente);
+    res.on('close', attente.abandon);
+    attentes.add(attente);
+  });
+}
+
 // Seules actions possibles depuis /jouer. Tout le reste (lancer, réglages, bots, co-hôte, reprises, narration…) est côté hôte.
 // Les actions d’animation (pause, passer…) restent réservées à l’hôte ou au co-hôte qu’il a désigné : vérifié plus bas.
 const actionsJoueurs = new Set(['rejoindre', 'recuperer', 'reprise', 'apercu', 'etat', 'absence', 'agir',
@@ -469,6 +612,7 @@ function gerer(salon, action, data, token, mode) {
   if (salon.cloture) return action === 'etat' ? vueSiChangee(salon, joueur, data.signature) : resume(salon, joueur);
   if (action === 'absence') {
     salon.presence.delete(joueur);
+    prevenirAttentes();
     if (joueur === salon.config.hote) salon.config.narration = false;
     if (actualiserPartie(salon)) sauvegarder();
     return resume(salon, joueur);
@@ -493,6 +637,7 @@ function gerer(salon, action, data, token, mode) {
     if (joueur !== salon.config.hote) throw erreurHttp(403, 'La narration utilise le téléphone de l’hôte.');
     salon.config.narration = data.active === true;
     const partie = salon.partie;
+    prevenirAttentes();
     if (data.active === true && partie?.pause === 'son' && partie.tour.preparation) {
       partie.tour.preparation.limite = Date.now() + 90_000;
     }
@@ -507,7 +652,10 @@ function gerer(salon, action, data, token, mode) {
     const partie = salon.partie;
     if (partie && partie.id === data.partieId) {
       if (data.lecture === true) {
-        if (salon.config.narration && joueur === salon.config.hote) partie.suivreAnnonce(data.annonce);
+        if (salon.config.narration && joueur === salon.config.hote) {
+          partie.suivreAnnonce(data.annonce);
+          prevenirAttentes();
+        }
       } else if ((Number.isInteger(data.annonce) || (!salon.config.narrationObligatoire && data.phase === partie.tour.numero)) &&
         partie.demarrerChrono(data.annonce)) {
         actualiserPartie(salon);
@@ -706,6 +854,19 @@ async function admin(req, res, chemin) {
     sauvegarder();
     return json(res, 200, { code: salon.code, partie: salon.partie?.suivi() ?? null });
   }
+  if (req.method === 'GET' && chemin === '/api/admin/carnet') return json(res, 200, carnetSansRecits());
+  const recit = chemin.match(/^\/api\/admin\/carnet\/([0-9a-f-]{36})$/);
+  if (req.method === 'GET' && recit) {
+    const partie = carnet.find(({ id }) => id === recit[1]);
+    if (!partie) throw erreurHttp(404, 'Cette partie n’est plus dans le carnet.');
+    return json(res, 200, partie);
+  }
+  if (req.method === 'POST' && chemin === '/api/admin/carnet/effacer') {
+    const { nom, confirme } = await lire(req);
+    if (confirme !== true) throw erreurHttp(400, 'Confirme cette action.');
+    effacerPersonne(nom);
+    return json(res, 200, carnetSansRecits());
+  }
   const gestion = chemin.match(/^\/api\/admin\/salons\/([A-HJ-NP-Z2-9]{6})\/(terminer|supprimer)$/);
   if (req.method === 'POST' && gestion) {
     modifierSalon(gestion[1], gestion[2], await lire(req));
@@ -715,8 +876,8 @@ async function admin(req, res, chemin) {
     return json(res, 200, enregistrerComposition(await lire(req)));
   }
   if (req.method === 'POST' && chemin === '/api/admin/son') {
-    const { evenement, fichier, volume } = await lire(req);
-    if (!Number.isInteger(volume) || volume < 0 || volume > 100 ||
+    const { evenement, fichier, volume, ambiance = son.ambiance } = await lire(req);
+    if ([volume, ambiance].some(niveau => !Number.isInteger(niveau) || niveau < 0 || niveau > 100) ||
         !annoncesDisponibles.includes(evenement) ||
         (fichier !== '' && !(await audiosAdmin()).some(audio => audio.nom === fichier))) {
       throw erreurHttp(400, 'Sélectionne une annonce, un MP3 disponible et un volume entre 0 et 100.');
@@ -724,7 +885,7 @@ async function admin(req, res, chemin) {
     const associations = { ...son.associations };
     if (fichier) associations[evenement] = fichier;
     else delete associations[evenement];
-    son = { volume, associations };
+    son = { volume, ambiance, associations };
     sauvegarder();
     return json(res, 200, son);
   }
@@ -765,7 +926,7 @@ function json(res, status, objet) {
 const formats = { html: 'text/html; charset=utf-8', css: 'text/css; charset=utf-8', js: 'text/javascript; charset=utf-8', mjs: 'text/javascript; charset=utf-8', png: 'image/png', svg: 'image/svg+xml', woff2: 'font/woff2', mp3: 'audio/mpeg', ico: 'image/x-icon', webmanifest: 'application/manifest+json; charset=utf-8', webp: 'image/webp' };
 const lienDeconnexion = '/outpost.goauthentik.io/sign_out';
 // Fichiers utiles à tout le monde : servis à la racine (hôte) et sous /jouer (joueurs).
-const fichierCommun = /^\/(?:(?:style|encre|polices)\.css|app\.js|icones\.svg|favicon\.ico|polices\/[a-z0-9-]+\.woff2|illustrations\/(?:roles\/)?[a-z-]+\.png|loup-garou\/roles\/[a-z-]+\.mjs|audio\/[a-z0-9-]+\.mp3)$/;
+const fichierCommun = /^\/(?:(?:style|encre|polices)\.css|app\.js|icones\.svg|favicon\.ico|polices\/[a-z0-9-]+\.woff2|illustrations\/(?:roles\/)?[a-z-]+\.png|loup-garou\/(?:roles\/)?[a-z-]+\.mjs|audio\/[a-z0-9-]+\.mp3)$/;
 // Appli sur l’écran d’accueil : côté hôte seulement, aux chemins que le hub laisse toujours passer.
 const fichierHote = /^\/(?:manifest\.webmanifest|sw\.js|apple-touch-icon\.png|icones\/icone-(?:192|512|512-maskable)\.png)$/;
 const textesCalcules = new Map();
@@ -929,7 +1090,13 @@ async function routeSalon(req, res, url, code, action, mode) {
   if (req.method !== 'POST') return json(res, 405, { erreur: 'Méthode invalide.' });
   const data = await lire(req);
   if (salons.get(code) !== salon) throw erreurHttp(404, 'Ce salon n’existe plus.');
-  return json(res, 200, gerer(salon, action, data, req.headers.authorization?.replace(/^Bearer /, ''), mode));
+  const token = req.headers.authorization?.replace(/^Bearer /, '');
+  let resultat = gerer(salon, action, data, token, mode);
+  if (action === 'etat' && resultat.inchange && data.attente === true) {
+    resultat = await attendreChangement(res, salon, token, data.signature) ?? resultat;
+    if (res.destroyed) return;
+  }
+  return json(res, 200, resultat);
 }
 
 // Espace des joueurs : tout ce qui est sous /jouer, ouvert sans connexion par la passerelle.
@@ -1004,5 +1171,8 @@ serveur.listen(Number(process.env.PORT ?? 3000), process.env.HOST ?? '0.0.0.0', 
 process.once('SIGTERM', () => {
   try { sauvegarder(); }
   catch { process.exitCode = 1; }
+  // Les téléphones en attente sont libérés tout de suite, sinon l’arrêt durerait jusqu’à leur réponse.
+  repondreAttentes(true);
   serveur.close();
+  setTimeout(() => serveur.closeIdleConnections(), 200);
 });

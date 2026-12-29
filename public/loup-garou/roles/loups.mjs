@@ -4,6 +4,7 @@ export default {
   nom: 'Loup-Garou',
   nomGroupe: 'Loups-Garous',
   camp: 'loups',
+  equilibre: -6,
   multiple: true,
   pouvoir: 'Choisis une cible chaque nuit avec les membres de ta meute.',
   art: { image: 'cartes-et-ambiances.png', taille: '300% auto', position: 'left top' },

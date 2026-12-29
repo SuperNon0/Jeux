@@ -720,6 +720,27 @@ export class Partie {
     };
   }
 
+  // Résultat d’une partie finie, pour le carnet : qui jouait quoi, qui a gagné, et la chronique complète.
+  resultat() {
+    const camp = id => roles[this.cartes.get(id)].camp;
+    const coupleMixte = this.couple && camp(this.couple[0]) !== camp(this.couple[1]);
+    const gagne = id => {
+      if (this.gagnant === 'amoureux') return this.couple.includes(id);
+      // Un couple mixte forme son propre camp : il ne gagne pas avec le village ni avec la meute.
+      if (['village', 'loups'].includes(this.gagnant)) return camp(id) === this.gagnant && !(coupleMixte && this.couple.includes(id));
+      return this.cartes.get(id) === this.gagnant;
+    };
+    const fin = this.tour.type === 'fin' ? this.tour.debut : Date.now();
+    return {
+      id: this.id, date: this.debutPartie, duree: Math.max(0, Math.round((fin - this.debutPartie - this.tempsSuspendu) / 1000)),
+      jours: this.jour, gagnant: this.gagnant,
+      joueurs: this.joueurs.map(({ id, nom }) => ({ id, nom, role: this.cartes.get(id), vivant: this.vivants.has(id), gagne: gagne(id),
+        ...(this.maire === id && { maire: true }), ...(this.couple?.includes(id) && { amoureux: true }),
+        ...(this.morts?.[0]?.id === id && { premierMort: true }) })),
+      chronique: this.chronique ?? [],
+    };
+  }
+
   vue(id) {
     const { type, numero, acteurs, cibles, reponses } = this.tour;
     const role = this.cartes.get(id);
@@ -770,6 +791,7 @@ export class Partie {
         ? { reponses: reponses.size, total: acteurs.length } : undefined,
       aRepondu: !nuit && reponses.has(id),
       bilan: type === 'fin' && !preparation ? Object.fromEntries(this.cartes) : undefined,
+      gagnants: type === 'fin' && !preparation ? this.resultat().joueurs.filter(({ gagne }) => gagne).map(({ id }) => id) : undefined,
       infoRole: roles[role]?.info?.(this, id),
       revelationPrivee: preparation ? undefined : roles[role]?.revelationPrivee?.(this, id),
       role, amoureux: this.nom(this.partenaireAmoureux(id)),

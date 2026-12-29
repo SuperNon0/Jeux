@@ -3,6 +3,7 @@ export default {
   id: 'voyante',
   nom: 'Voyante',
   camp: 'village',
+  equilibre: 7,
   classique: true,
   pouvoir: 'Découvre le rôle d’une personne chaque nuit. Tes révélations restent dans ton journal privé.',
   art: { image: 'cartes-et-ambiances.png', taille: '300% auto', position: 'right top' },

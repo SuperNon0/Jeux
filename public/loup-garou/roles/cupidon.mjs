@@ -3,6 +3,7 @@ export default {
   id: 'cupidon',
   nom: 'Cupidon',
   camp: 'village',
+  equilibre: -2,
   pouvoir: 'La première nuit, lie deux personnes, toi compris si tu le veux. Si l’une meurt, l’autre meurt de chagrin. Un couple formé d’un loup et d’un membre du village gagne s’il reste seul en vie.',
   art: { image: 'roles-extension.png', taille: '200% 200%', position: 'right bottom' },
   nuit: { rang: 10, premiereNuitSeulement: true, titre: 'Forme un couple', icone: 'heart' },

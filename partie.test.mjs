@@ -772,7 +772,7 @@ test('une seule adresse : /jouer ne donne jamais accès aux actions de l’hôte
   assert.equal((await appel('/api/admin/son', { donnees: { ...audioReglage, fichier: 'inconnu.mp3' } })).status, 400);
   assert.equal((await appel('/api/admin/son', { donnees: audioReglage })).status, 200);
   const reglage = await (await appel('/api/configuration', { joueur: true })).json();
-  assert.deepEqual(reglage.son, { associations: { distribution: 'test-annonce.mp3' }, volume: 73 });
+  assert.deepEqual(reglage.son, { associations: { distribution: 'test-annonce.mp3' }, volume: 73, ambiance: 40 });
 
   const maj = '/api/admin/miseajour';
   assert.equal((await appel(maj, { joueur: true, donnees: { confirme: true } })).status, 404);
